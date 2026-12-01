@@ -20,7 +20,18 @@ import (
 func (m *CopilotModel) Stream(ctx context.Context, in []*schema.Message, opts ...model.Option) (*schema.StreamReader[*schema.Message], error) {
 	resolvedModel := m.resolveModel(opts...)
 
-	if IsAutoModel(resolvedModel) {
+	switch {
+	case IsFusionModel(resolvedModel):
+		selected, err := m.resolveFusion(ctx, in)
+		if err != nil {
+			return nil, err
+		}
+		// Inject the resolved model so buildChatRequest/buildResponsesRequest
+		// and useResponsesAPI see the concrete ID, not the Fusion sentinel.
+		// applyAutoSession already propagated the session token.
+		opts = append([]model.Option{model.WithModel(selected)}, opts...)
+		resolvedModel = selected
+	case IsAutoModel(resolvedModel):
 		selected, err := m.ensureAutoModel(ctx)
 		if err != nil {
 			return nil, err
@@ -30,7 +41,7 @@ func (m *CopilotModel) Stream(ctx context.Context, in []*schema.Message, opts ..
 		opts = append([]model.Option{model.WithModel(selected)}, opts...)
 		resolvedModel = selected
 		// Session token was acquired by ensureAutoModel; skip ensureSessionToken.
-	} else {
+	default:
 		if err := m.ensureSessionToken(ctx, resolvedModel); err != nil {
 			return nil, err
 		}

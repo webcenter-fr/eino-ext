@@ -137,6 +137,10 @@ type Config struct {
 	// every call for any model that would have used /responses.
 	ForceChatCompletions bool `validate:"omitempty" jsonschema:"description=Force /chat/completions endpoint for github-copilot even for models that would use /responses"`
 
+	// FusionTier selects the Copilot Fusion effort tier when Model is "fusion".
+	// Only meaningful for the github-copilot provider; ignored otherwise.
+	FusionTier string `validate:"omitempty,oneof=standard high max" jsonschema:"description=Copilot Fusion tier: standard, high, or max (used with Model=fusion)"`
+
 	// Logger is an optional *logrus.Entry passed through to the underlying
 	// provider. When nil, providers use their own default (which may be a
 	// discard logger). Inject a logger to receive structured diagnostics
@@ -207,6 +211,7 @@ func newCopilot(ctx context.Context, cfg *Config) (model.ToolCallingChatModel, e
 		TLSSkipVerify:        cfg.TLSSkipVerify,
 		Model:                cfg.Model,
 		ForceChatCompletions: cfg.ForceChatCompletions,
+		FusionTier:           copilot.FusionTier(cfg.FusionTier),
 		Logger:               cfg.Logger,
 	}
 
