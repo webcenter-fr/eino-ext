@@ -1,0 +1,181 @@
+package copilot
+
+import (
+	"strings"
+
+	"emperror.dev/errors"
+)
+
+// modelCapability is the resolved set of routing/capability facts for a model
+// ID. It is the single source of truth for the five "supporting a model"
+// decisions: endpoint routing, temperature, session token, reasoning efforts,
+// and Fusion recognition.
+type modelCapability struct {
+	UsesResponses     bool     // prefer /responses over /chat/completions
+	OmitTemperature   bool     // reasoning: never send temperature
+	NeedsSessionToken bool     // acquire Copilot-Session-Token before the call
+	ReasoningEfforts  []string // allowed reasoning_effort values (empty = unknown)
+	Fusion            bool     // model ID is the Fusion routing sentinel
+}
+
+// capabilityRule is one row in the declarative fallback table used when the
+// catalog is not cached. Exactly one of ID (exact, lowercase) or Prefix
+// (case-insensitive prefix) is set.
+type capabilityRule struct {
+	ID                string
+	Prefix            string
+	UsesResponses     bool
+	OmitTemperature   bool
+	NeedsSessionToken bool
+	ReasoningEfforts  []string
+	Fusion            bool
+}
+
+// knownModelRules is the deterministic fallback for models the catalog does not
+// (yet) list. Exact-ID rules (Fusion) are matched before any prefix rule; prefix
+// rules are matched first-wins, so more specific prefixes must come first. New
+// models are supported by adding a row here rather than by editing scattered
+// regexps.
+var knownModelRules = []capabilityRule{
+	// GPT-6.x — reasoning, /responses, session token.
+	{Prefix: "gpt-6", UsesResponses: true, OmitTemperature: true, NeedsSessionToken: true,
+		ReasoningEfforts: []string{"minimal", "low", "medium", "high", "xhigh"}},
+	// GPT-5.6 — same, and must not be shadowed by any bare gpt-5 rule.
+	{Prefix: "gpt-5.6", UsesResponses: true, OmitTemperature: true, NeedsSessionToken: true,
+		ReasoningEfforts: []string{"minimal", "low", "medium", "high", "xhigh"}},
+	// Grok — served only by /responses, but temperature is still accepted.
+	{Prefix: "grok-", UsesResponses: true, OmitTemperature: false, NeedsSessionToken: true,
+		ReasoningEfforts: []string{"low", "medium", "high"}},
+	// MAI Code and Kimi — chat completions, reasoning, omit temperature.
+	{Prefix: "mai-code-", UsesResponses: false, OmitTemperature: true, NeedsSessionToken: true},
+	{Prefix: "kimi-", UsesResponses: false, OmitTemperature: true, NeedsSessionToken: true},
+	// Fusion sentinel — exact match only so fusion-* variants stay unknown.
+	{ID: "fusion", Fusion: true, NeedsSessionToken: true, OmitTemperature: true},
+}
+
+// lookupRule returns the declarative-table rule for id (lowercase): an exact ID
+// match first, then the first matching prefix. ok is false when none match.
+func lookupRule(id string) (capabilityRule, bool) {
+	for _, r := range knownModelRules {
+		if r.ID != "" && r.ID == id {
+			return r, true
+		}
+	}
+	for _, r := range knownModelRules {
+		if r.Prefix != "" && strings.HasPrefix(id, r.Prefix) {
+			return r, true
+		}
+	}
+	return capabilityRule{}, false
+}
+
+// findCatalogModel returns the catalog entry for modelID (case- and
+// whitespace-insensitive), or ok=false when the catalog is empty or the model
+// is absent.
+func findCatalogModel(modelID string, catalog []ModelInfo) (ModelInfo, bool) {
+	needle := strings.TrimSpace(modelID)
+	for i := range catalog {
+		if strings.EqualFold(strings.TrimSpace(catalog[i].ID), needle) {
+			return catalog[i], true
+		}
+	}
+	return ModelInfo{}, false
+}
+
+// resolveCapability returns the capability facts for modelID, consulted in
+// order: cached catalog (authoritative) → knownModelRules table → legacy
+// heuristic. It never panics on an empty catalog or a missing endpoint list.
+func resolveCapability(modelID string, catalog []ModelInfo) modelCapability {
+	id := strings.ToLower(strings.TrimSpace(modelID))
+
+	// 1. Catalog: authoritative when populated and the model advertises
+	//    supported_endpoints. A missing endpoint list means "unknown
+	//    preference", so fall through to the table/heuristic.
+	if mi, ok := findCatalogModel(modelID, catalog); ok && len(mi.SupportedEndpoints) > 0 {
+		c := modelCapability{
+			NeedsSessionToken: needsSessionToken(modelID),
+			ReasoningEfforts:  mi.ReasoningEfforts,
+			Fusion:            IsFusionModel(modelID),
+		}
+		for _, ep := range mi.SupportedEndpoints {
+			if ep == "/responses" {
+				c.UsesResponses = true
+				break
+			}
+		}
+		// The catalog carries no explicit temperature flag; a reasoning-capable
+		// model is assumed to reject temperature, so reasoning implies
+		// omission — except Grok, which accepts temperature even though it is a
+		// reasoning model. Keeping temperature for Grok in both the catalog and
+		// table paths keeps this decision consistent with the fallback table.
+		c.OmitTemperature = mi.SupportsReasoning && !strings.HasPrefix(id, "grok-")
+		return c
+	}
+
+	// 2. Declarative table: exact ID first, then first matching prefix.
+	if r, ok := lookupRule(id); ok {
+		return ruleToCapability(r)
+	}
+
+	// 3. Legacy heuristic fallback.
+	return modelCapability{
+		UsesResponses:     wouldUseResponses(modelID),
+		OmitTemperature:   isReasoningModel(modelID),
+		NeedsSessionToken: needsSessionToken(modelID),
+		Fusion:            IsFusionModel(modelID),
+	}
+}
+
+// ruleToCapability converts a table row into a resolved capability.
+func ruleToCapability(r capabilityRule) modelCapability {
+	return modelCapability{
+		UsesResponses:     r.UsesResponses,
+		OmitTemperature:   r.OmitTemperature,
+		NeedsSessionToken: r.NeedsSessionToken,
+		ReasoningEfforts:  r.ReasoningEfforts,
+		Fusion:            r.Fusion,
+	}
+}
+
+// capability resolves the capability facts for modelID against the cached
+// catalog snapshot.
+func (m *CopilotModel) capability(modelID string) modelCapability {
+	return resolveCapability(modelID, m.getCachedModels())
+}
+
+// catalogHasChatCompletions reports whether modelID is known to the catalog and
+// advertises /chat/completions. When the model or its endpoint list is unknown
+// the answer is true, so ForceChatCompletions is not silently disabled for
+// models the catalog cannot vouch for.
+func catalogHasChatCompletions(modelID string, catalog []ModelInfo) bool {
+	mi, ok := findCatalogModel(modelID, catalog)
+	if !ok || len(mi.SupportedEndpoints) == 0 {
+		return true
+	}
+	for _, ep := range mi.SupportedEndpoints {
+		if ep == "/chat/completions" {
+			return true
+		}
+	}
+	return false
+}
+
+// validateReasoningEffort rejects an explicit effort that the cached catalog
+// advertises the model does not support, before any HTTP call. The catalog is
+// authoritative only when present; absent, the check is skipped because the
+// fallback-table effort lists are best-effort.
+func (m *CopilotModel) validateReasoningEffort(modelID string, effort ReasoningEffort) error {
+	if effort == "" {
+		return nil
+	}
+	mi, ok := findCatalogModel(modelID, m.getCachedModels())
+	if !ok || len(mi.ReasoningEfforts) == 0 {
+		return nil
+	}
+	for _, e := range mi.ReasoningEfforts {
+		if strings.EqualFold(e, string(effort)) {
+			return nil
+		}
+	}
+	return errors.Errorf("copilot: reasoning_effort %q not supported by model %q (supported: %v)", effort, modelID, mi.ReasoningEfforts)
+}

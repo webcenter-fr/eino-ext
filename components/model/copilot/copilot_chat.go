@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -555,7 +556,11 @@ func (m *CopilotModel) buildChatRequest(in []*schema.Message, stream bool, opts 
 		resolvedModel = *options.Model
 	}
 	if resolvedModel == "" {
-		return copilotChatRequest{}, errors.New("copilot: model must not be empty; set Config.Model or pass model.WithModel()")
+		return copilotChatRequest{}, errors.Errorf("copilot: model must not be empty; set Config.Model or pass model.WithModel() (use %q for auto-selection or %q for Copilot Fusion)", ModelAuto, FusionModel)
+	}
+
+	if err := m.validateReasoningEffort(resolvedModel, effort); err != nil {
+		return copilotChatRequest{}, err
 	}
 
 	req := copilotChatRequest{
@@ -573,7 +578,7 @@ func (m *CopilotModel) buildChatRequest(in []*schema.Message, stream bool, opts 
 		Seed:             seed,
 	}
 
-	if !isReasoningModel(resolvedModel) {
+	if !m.capability(resolvedModel).OmitTemperature {
 		req.Temperature = options.Temperature
 	}
 	if stream {
@@ -688,7 +693,18 @@ func usageToTokenUsage(u *copilotUsage) *schema.TokenUsage {
 func (m *CopilotModel) Generate(ctx context.Context, in []*schema.Message, opts ...model.Option) (*schema.Message, error) {
 	resolvedModel := m.resolveModel(opts...)
 
-	if IsAutoModel(resolvedModel) {
+	switch {
+	case IsFusionModel(resolvedModel):
+		selected, err := m.resolveFusion(ctx, in)
+		if err != nil {
+			return nil, err
+		}
+		// Inject the resolved model so buildChatRequest/buildResponsesRequest
+		// and useResponsesAPI see the concrete ID, not the Fusion sentinel.
+		// applyAutoSession already propagated the session token.
+		opts = append([]model.Option{model.WithModel(selected)}, opts...)
+		resolvedModel = selected
+	case IsAutoModel(resolvedModel):
 		selected, err := m.ensureAutoModel(ctx)
 		if err != nil {
 			return nil, err
@@ -698,7 +714,7 @@ func (m *CopilotModel) Generate(ctx context.Context, in []*schema.Message, opts 
 		opts = append([]model.Option{model.WithModel(selected)}, opts...)
 		resolvedModel = selected
 		// Session token was acquired by ensureAutoModel; skip ensureSessionToken.
-	} else {
+	default:
 		if err := m.ensureSessionToken(ctx, resolvedModel); err != nil {
 			return nil, err
 		}
@@ -826,54 +842,65 @@ func xInitiator(in []*schema.Message) string {
 // gpt5ModelPattern matches GPT-N model IDs where N >= 5.
 var gpt5ModelPattern = regexp.MustCompile(`^gpt-(\d+)`)
 
+// gptModelNumber returns the numeric component N of a gpt-N model ID (e.g. 5
+// for "gpt-5.4-nano", 6 for "gpt-6-sol"), or 0 when the ID is not a gpt-N model.
+func gptModelNumber(modelID string) int {
+	match := gpt5ModelPattern.FindStringSubmatch(strings.ToLower(modelID))
+	if match == nil {
+		return 0
+	}
+	n, err := strconv.Atoi(match[1])
+	if err != nil {
+		return 0
+	}
+	return n
+}
+
 // wouldUseResponses reports whether a model ID would be routed to /responses
 // based on the model-ID heuristic (fallback when catalog is not cached).
 func wouldUseResponses(modelID string) bool {
-	match := gpt5ModelPattern.FindStringSubmatch(modelID)
-	if match == nil {
-		return false
-	}
-	// gpt-5-mini — both /chat/completions and /responses work; prefer /chat/completions.
-	if modelID == "gpt-5-mini" || strings.HasPrefix(modelID, "gpt-5-mini-") {
-		return false
-	}
-	// All other gpt-5+ models → /responses.  gpt-5.4-nano, gpt-5.4-mini, gpt-5.5
-	// list only /responses in their catalog and must not be routed to /chat/completions.
-	var n int
-	if _, err := fmt.Sscanf(match[1], "%d", &n); err == nil && n >= 5 {
+	id := strings.ToLower(strings.TrimSpace(modelID))
+	// Grok models are served only by /responses.
+	if strings.HasPrefix(id, "grok-") {
 		return true
 	}
-	return false
+	// gpt-5-mini — both /chat/completions and /responses work; prefer /chat/completions.
+	if id == "gpt-5-mini" || strings.HasPrefix(id, "gpt-5-mini-") {
+		return false
+	}
+	// All other gpt-N (N>=5) models → /responses. gpt-5.4-nano, gpt-5.4-mini,
+	// and gpt-5.5 list only /responses in their catalog and must not be routed
+	// to /chat/completions.
+	return gptModelNumber(id) >= 5
 }
 
 // useResponsesAPI returns true when the model should use the Copilot Responses
 // API endpoint (/responses) instead of /chat/completions.
 //
-// When a model catalog is cached via ListModelsCache, supported_endpoints from
-// the catalog drive the decision. Otherwise the model-ID heuristic (wouldUseResponses)
-// is used as fallback. ForceChatCompletions overrides both to false.
+// Routing comes from resolveCapability (catalog → table → heuristic). Fusion is
+// never routed here: it is served by the /auto flow. ForceChatCompletions
+// overrides the decision except for a catalog-known Responses-only model, which
+// it must never 400 by forcing /chat/completions.
 func (m *CopilotModel) useResponsesAPI(modelID string) bool {
-	if m.cfg.ForceChatCompletions {
-		if wouldUseResponses(modelID) && m.logger != nil {
-			m.logger.Debugf("copilot: ForceChatCompletions=true overriding /responses routing for model %q; using /chat/completions instead", modelID)
-		}
+	if IsFusionModel(modelID) {
 		return false
 	}
 
-	if cached := m.getCachedModels(); len(cached) > 0 {
-		for _, mi := range cached {
-			if mi.ID == modelID {
-				for _, ep := range mi.SupportedEndpoints {
-					if ep == "/responses" {
-						return true
-					}
-				}
-				return false
-			}
+	cached := m.getCachedModels()
+	if !resolveCapability(modelID, cached).UsesResponses {
+		return false
+	}
+
+	if m.cfg.ForceChatCompletions {
+		if catalogHasChatCompletions(modelID, cached) {
+			return false
+		}
+		if m.logger != nil {
+			m.logger.Warnf("copilot: ForceChatCompletions ignored for %q (catalog has no /chat/completions)", modelID)
 		}
 	}
 
-	return wouldUseResponses(modelID)
+	return true
 }
 
 // PopulateModelsCache calls ListModels with the model's current token and base
@@ -923,18 +950,14 @@ func (m *CopilotModel) generateResponses(ctx context.Context, in []*schema.Messa
 }
 
 // isReasoningModel reports whether a model ID corresponds to a reasoning-capable
-// model for which temperature is unsupported (any gpt-5*, Claude, Gemini).
-// Temperature must be omitted for these models to avoid 400 errors.
+// model for which temperature is unsupported (any gpt-N with N>=5, Claude,
+// Gemini). Temperature must be omitted for these models to avoid 400 errors.
+// It is the legacy heuristic fallback used by resolveCapability; call sites
+// should consult resolveCapability instead.
 func isReasoningModel(modelID string) bool {
-	lower := strings.ToLower(modelID)
-	if strings.HasPrefix(lower, "gpt-5") {
+	id := strings.ToLower(strings.TrimSpace(modelID))
+	if gptModelNumber(id) >= 5 {
 		return true
 	}
-	if strings.HasPrefix(lower, "claude-") {
-		return true
-	}
-	if strings.HasPrefix(lower, "gemini-") {
-		return true
-	}
-	return false
+	return strings.HasPrefix(id, "claude-") || strings.HasPrefix(id, "gemini-")
 }
