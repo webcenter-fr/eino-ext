@@ -337,7 +337,11 @@ func (m *CopilotModel) buildResponsesRequest(in []*schema.Message, opts ...model
 		resolvedModel = *options.Model
 	}
 	if resolvedModel == "" {
-		return responsesRequest{}, errors.New("copilot: model must not be empty; set Config.Model or pass model.WithModel()")
+		return responsesRequest{}, errors.Errorf("copilot: model must not be empty; set Config.Model or pass model.WithModel() (use %q for auto-selection or %q for Copilot Fusion)", ModelAuto, FusionModel)
+	}
+
+	if err := m.validateReasoningEffort(resolvedModel, effort); err != nil {
+		return responsesRequest{}, err
 	}
 
 	req := responsesRequest{
@@ -347,7 +351,7 @@ func (m *CopilotModel) buildResponsesRequest(in []*schema.Message, opts ...model
 		TopP:            options.TopP,
 	}
 
-	if !isReasoningModel(resolvedModel) {
+	if !m.capability(resolvedModel).OmitTemperature {
 		req.Temperature = options.Temperature
 	}
 
@@ -397,19 +401,23 @@ func convertResponsesToolChoice(tc *schema.ToolChoice, allowedToolNames []string
 	}
 }
 
-// shouldSetReasoningDefaults reports whether the model ID qualifies for
-// GPT-5 default reasoning configuration (effort "medium", summary "auto",
-// include ["reasoning.encrypted_content"]) when no explicit reasoning
-// effort is configured. Backported from kilocode gpt5DefaultOptions.
+// shouldSetReasoningDefaults reports whether the model ID qualifies for the
+// GPT-5-class default reasoning configuration (effort "medium", summary "auto",
+// include ["reasoning.encrypted_content"]) when no explicit reasoning effort is
+// configured. Backported from kilocode gpt5DefaultOptions.
 //
-// GPT-5 models receive defaults; gpt-5-chat and gpt-5-pro variants
-// do not (they handle reasoning differently).
+// GPT-N (N>=5) models receive defaults; gpt-5-chat and gpt-5-pro variants do
+// not (they handle reasoning differently). This encodes GPT-specific
+// summary/include defaults, so it stays keyed on the GPT family rather than on
+// the generic capability struct.
 func shouldSetReasoningDefaults(modelID string, configuredEffort ReasoningEffort) bool {
-	id := strings.ToLower(modelID)
-	return strings.Contains(id, "gpt-5") &&
+	if configuredEffort != "" {
+		return false
+	}
+	id := strings.ToLower(strings.TrimSpace(modelID))
+	return gptModelNumber(id) >= 5 &&
 		!strings.Contains(id, "gpt-5-chat") &&
-		!strings.Contains(id, "gpt-5-pro") &&
-		configuredEffort == ""
+		!strings.Contains(id, "gpt-5-pro")
 }
 
 func convertResponsesTools(tools []*schema.ToolInfo) []responsesTool {

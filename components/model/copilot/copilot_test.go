@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -600,6 +601,7 @@ func TestUseResponsesAPI(t *testing.T) {
 	tests := []struct {
 		model                string
 		forceChatCompletions bool
+		catalog              []ModelInfo
 		want                 bool
 	}{
 		// GPT-5+ models → /responses
@@ -610,7 +612,11 @@ func TestUseResponsesAPI(t *testing.T) {
 		{model: "gpt-5.4-nano", forceChatCompletions: false, want: true},
 		{model: "gpt-6", forceChatCompletions: false, want: true},
 		{model: "gpt-6.1", forceChatCompletions: false, want: true},
+		{model: "gpt-6-sol", forceChatCompletions: false, want: true},
+		{model: "gpt-5.6-luna", forceChatCompletions: false, want: true},
 		{model: "gpt-55", forceChatCompletions: false, want: true},
+		// Grok is Responses-only.
+		{model: "grok-4.7", forceChatCompletions: false, want: true},
 		// gpt-5-mini and gpt-5.4-nano variants → /chat/completions (API rejects on /responses)
 		{model: "gpt-5-mini", forceChatCompletions: false, want: false},
 		{model: "gpt-5-mini-2025-08-07", forceChatCompletions: false, want: false},
@@ -619,10 +625,26 @@ func TestUseResponsesAPI(t *testing.T) {
 		{model: "gpt-4", forceChatCompletions: false, want: false},
 		{model: "claude-3.5-sonnet", forceChatCompletions: false, want: false},
 		{model: "", forceChatCompletions: false, want: false},
+		// Fusion uses the /auto flow, never chat/responses directly.
+		{model: "fusion", forceChatCompletions: false, want: false},
+		{model: " Fusion ", forceChatCompletions: true, want: false},
 		// ForceChatCompletions overrides all → /chat/completions
 		{model: "gpt-5", forceChatCompletions: true, want: false},
 		{model: "gpt-5-chat-latest", forceChatCompletions: true, want: false},
 		{model: "gpt-5.4-mini", forceChatCompletions: true, want: false},
+		// ForceChatCompletions must never 400 a catalog-known Responses-only model.
+		{
+			model:                "gpt-5.4-nano",
+			forceChatCompletions: true,
+			catalog:              []ModelInfo{{ID: "gpt-5.4-nano", SupportedEndpoints: []string{"/responses"}}},
+			want:                 true,
+		},
+		// Catalog-driven chat-only routing.
+		{
+			model:   "claude-3.5-sonnet",
+			catalog: []ModelInfo{{ID: "claude-3.5-sonnet", SupportedEndpoints: []string{"/chat/completions"}}},
+			want:    false,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.model, func(t *testing.T) {
@@ -630,6 +652,10 @@ func TestUseResponsesAPI(t *testing.T) {
 				cfg: &Config{
 					ForceChatCompletions: tt.forceChatCompletions,
 				},
+				modelsMu: &sync.RWMutex{},
+			}
+			if tt.catalog != nil {
+				m.setModelsCache(tt.catalog)
 			}
 			if got := m.useResponsesAPI(tt.model); got != tt.want {
 				t.Errorf("useResponsesAPI(%q) with ForceChatCompletions=%v = %v, want %v", tt.model, tt.forceChatCompletions, got, tt.want)
@@ -655,6 +681,14 @@ func TestWouldUseResponses(t *testing.T) {
 		{model: "gpt-6.1", want: true},
 		{model: "gpt-55", want: true},
 		{model: "gpt-5-dashed", want: true},
+		// Grok — Responses-only.
+		{model: "grok-4.7", want: true},
+		{model: "grok-4.5", want: true},
+		// GPT-6.x — Responses.
+		{model: "gpt-6-sol", want: true},
+		{model: "gpt-6.1-sol", want: true},
+		// Fusion is served by the /auto flow, never chat/responses.
+		{model: "fusion", want: false},
 		// gpt-5-mini variants → false (prefer /chat/completions)
 		{model: "gpt-5-mini", want: false},
 		{model: "gpt-5-mini-2025-08-07", want: false},
@@ -876,6 +910,19 @@ func TestNeedsSessionToken(t *testing.T) {
 		{model: "gpt-5.4-mini", want: true},
 		{model: "gpt-5.5", want: true},
 		{model: "gpt-5.4", want: true},
+		// GPT-6.x / GPT-5.6 need session tokens (numeric regexp + table).
+		{model: "gpt-6-astra", want: true},
+		{model: "gpt-6-sol", want: true},
+		{model: "gpt-6.1-sol", want: true},
+		{model: "gpt-5.6-luna", want: true},
+		// Grok needs a session token (table).
+		{model: "grok-4.7", want: true},
+		// MAI Code / Kimi need session tokens (table).
+		{model: "mai-code-2", want: true},
+		{model: "kimi-k3", want: true},
+		// Fusion needs a session token (table).
+		{model: "fusion", want: true},
+		{model: " Fusion ", want: true},
 		// Non-GPT-5 models do NOT need session tokens.
 		{model: "gpt-4o", want: false},
 		{model: "gpt-4.1", want: false},
@@ -884,6 +931,7 @@ func TestNeedsSessionToken(t *testing.T) {
 		{model: "claude-haiku-4.5", want: false},
 		{model: "claude-opus-5", want: false},
 		{model: "gemini-2.5-flash", want: false},
+		{model: "gemini-3.8-flash", want: false},
 		{model: "", want: false},
 	}
 	for _, tt := range tests {
