@@ -96,6 +96,7 @@ For integration tests:
 |---------|---------|
 | `COPILOT_INTEGRATION` | Set to `1` to enable integration tests |
 | `COPILOT_FREE_TIER` | Set to `1` to run the free-tier integration suite (requires `GITHUB_TOKEN=github_pat_...`) |
+| `COPILOT_FUSION` | Set to `1` (with `COPILOT_INTEGRATION=1`) to run the Copilot Fusion integration test |
 | `COPILOT_API_URL` | Override base URL for debugging (default: `https://api.individual.githubcopilot.com`) |
 
 ## Free-tier Copilot support
@@ -197,6 +198,38 @@ msg, err := m.Generate(ctx, messages, model.WithModel("gpt-4o"))
   quota), the error is surfaced directly to the caller. The provider does
   **not** silently fall back to a hardcoded model.
 
+## Copilot Fusion (`Model: "fusion"`)
+
+Copilot Fusion is **not a model** — it is a runtime router that selects and
+delegates to underlying models and returns a single response. Set
+`Config.Model` (or a per-call `model.WithModel`) to `copilot.FusionModel`
+(`"fusion"`, case-insensitive) and pick an effort tier via `Config.FusionTier`:
+
+```go
+m, err := copilot.NewCopilotChatModel(ctx, &copilot.Config{
+    GitHubToken: os.Getenv("GITHUB_TOKEN"),
+    Model:       copilot.FusionModel,
+    FusionTier:  copilot.FusionTierHigh, // standard | high | max
+})
+```
+
+Behavior:
+
+- The provider resolves the sentinel via `POST /auto` (with the internal tier
+  name mapped from the public `FusionTier`), stores the returned session token,
+  and runs inference on the selected model.
+- Temperature is always omitted (Fusion has no temperature of its own).
+- The resolved model and session token are cached and refreshed like auto mode,
+  and are exposed via `ResolvedAutoModel()`.
+- **No silent fallback**: if `/auto` is unavailable or refuses, an explicit
+  error is returned.
+
+> **Note:** `POST /auto` and its internal tier names
+> (`balance`/`hydrafusion`/`hydrafusion-max`) are **undocumented** and may
+> change. The mapping is isolated in `fusion.go`; if the live protocol differs,
+> only that file needs adjusting. The `fast` tier (VS Code inline-chat only) is
+> intentionally unsupported.
+
 ## Request headers
 
 Every request to the Copilot API includes these headers:
@@ -205,7 +238,7 @@ Every request to the Copilot API includes these headers:
 |--------|-------|---------|
 | `Authorization` | `Bearer {token}` | OAuth authentication |
 | `Copilot-Integration-Id` | `copilot-developer-cli` | Required for full model catalog (32 models) |
-| `Copilot-Session-Token` | JWT from `/models/session` | Required for premium models (GPT-5, Claude, Gemini) |
+| `Copilot-Session-Token` | JWT from `/models/session` | Required for GPT-5+/GPT-6, Grok, MAI Code, Kimi, and Fusion (Claude/Gemini do not need one) |
 | `User-Agent` | `copilot/1.0.70 ...` | Required by Copilot API |
 | `Editor-Version` | `copilot/1.0.70` | Required by Copilot API |
 | `Openai-Intent` | `conversation-agent` | Required by Copilot API |
@@ -217,8 +250,10 @@ Every request to the Copilot API includes these headers:
 
 ## Model session token flow
 
-Premium models (GPT-5, Claude, Gemini) require a **model session token**. The
-flow is:
+GPT-5+/GPT-6, Grok, MAI Code, Kimi, and Fusion models require a **model session
+token**. Claude and Gemini models work via `/chat/completions` without one (the
+session endpoint does not currently return Claude/Gemini models in its
+`available_models` list). The flow is:
 
 1. `POST /models/session` with body `{"auto_mode":{"model_hints":["<modelId>"]}}`
 2. Response: `{session_token (JWT), expires_at, selected_model, available_models}`
@@ -233,29 +268,49 @@ model. Set `Config.SessionToken` to provide a pre-obtained token.
 | Model family | Temperature support | Notes |
 |---|---|---|
 | GPT-5 (`gpt-5-mini`, `gpt-5.4-nano`, …) | **Unsupported** | Any value other than omitted returns 400. Omitted automatically. |
+| GPT-6 / GPT-5.6 (`gpt-6-sol`, `gpt-5.6-luna`, …) | **Unsupported** | Reasoning models; temperature omitted automatically. |
+| Grok (`grok-4.5`, `grok-4.6`, `grok-4.7`) | Supported | Responses-only, but temperature is accepted. |
+| MAI Code (`mai-code-*`) / Kimi (`kimi-*`) | **Unsupported** | Reasoning models; temperature omitted automatically. |
+| Copilot Fusion (`fusion`) | **Unsupported** | A routing layer, not a model: no fixed temperature; always omitted. |
 | Standard OpenAI (`gpt-4.1`, `gpt-4o`, `gpt-3.5-turbo`) | 0.0 – 2.0 | Full range supported. |
 | Claude (`claude-haiku-4.5`, …) | 0.0 – 1.0 | Values >1 clamp to 1.0. |
 | Gemini | 0.0 – 1.0 | (after enablement) |
 
+When the catalog is cached it is authoritative: a model whose catalog entry
+reports reasoning support has its temperature omitted — except Grok, which
+accepts temperature even though it is a reasoning model (kept in both the
+catalog and fallback paths).
+
 ## Endpoint routing
 
-Models are routed to the appropriate endpoint based on their catalog:
+Models are routed to the appropriate endpoint based on their catalog (when
+cached) and, failing that, a declarative fallback table + model-ID heuristic:
 
 | Condition | Endpoint |
 |---|---|
-| GPT-5-class models with `/responses` in `supported_endpoints` | `/responses` (with `input` body) |
+| GPT-5/GPT-6/GPT-5.6-class models with `/responses` in `supported_endpoints` | `/responses` (with `input` body) |
+| Grok (`grok-*`) | `/responses` (Responses-only) |
 | Models with `/chat/completions` in `supported_endpoints` | `/chat/completions` (with `messages` body) |
 | `gpt-5.4-nano`, `gpt-5.4-mini`, `gpt-5.5` | `/responses` (only endpoint listed) |
+| Copilot Fusion (`fusion`) | **auto routing** via `POST /auto` (never `/chat/completions` or `/responses` directly) |
 
-`ForceChatCompletions` overrides routing but rejects models whose catalog
-lacks `/chat/completions`.
+`ForceChatCompletions` overrides routing to `/chat/completions`, but **never**
+for a model the catalog shows as Responses-only (no `/chat/completions` in
+`supported_endpoints`): such a model stays on `/responses` and a warning is
+logged, so forcing it can never produce a 400.
 
 ## Reasoning effort
 
 Available values: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.
 
-Each model supports a subset; validate against the model's catalog
-`reasoning_effort` list. Omit the field when the model has none.
+Each model supports a subset; when the catalog is cached the configured/per-call
+effort is validated against the model's catalog `reasoning_effort` list before
+the request (an unsupported value is rejected locally). Omit the field when the
+model has none.
+
+Copilot Fusion uses a **separate** concept, `FusionTier`
+(`standard`/`high`/`max`), configured via `Config.FusionTier`. It selects how
+much compute the Fusion router spends and is unrelated to `reasoning_effort`.
 
 ## Usage
 
@@ -325,10 +380,11 @@ m, err := copilot.NewCopilotChatModel(ctx, &copilot.Config{
 | `BaseURL` | `string` | Override Copilot API base URL |
 | `Timeout` | `time.Duration` | API request timeout (≥1s, default 60m) |
 | `TLSSkipVerify` | `bool` | Skip TLS certificate verification |
-| `Model` | `string` | Model ID to use (required at call time; can be overridden via `model.WithModel`). Set to `copilot.ModelAuto` (`"auto"`) to let the Copilot API select the model automatically. |
+| `Model` | `string` | Model ID to use (required at call time; can be overridden via `model.WithModel`). Set to `copilot.ModelAuto` (`"auto"`) to let the Copilot API select the model automatically, or `copilot.FusionModel` (`"fusion"`) to use Copilot Fusion. |
 | `Temperature` | `*float32` | Sampling temperature (0 to 2 for standard models; omitted for reasoning models) |
 | `MaxCompletionTokens` | `*int` | Upper bound on generated tokens (sent as `max_tokens` for chat, `max_output_tokens` for responses) |
 | `ReasoningEffort` | `ReasoningEffort` | Reasoning effort: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
+| `FusionTier` | `FusionTier` | Copilot Fusion tier: `standard`, `high`, or `max` (used with `Model=fusion`) |
 | `ForceChatCompletions` | `bool` | Force `/chat/completions` endpoint even for models that would use `/responses` |
 | `FrequencyPenalty` | `*float32` | Frequency penalty (-2 to 2) |
 | `PresencePenalty` | `*float32` | Presence penalty (-2 to 2) |
@@ -407,6 +463,11 @@ COPILOT_INTEGRATION=1 COPILOT_FREE_TIER=1 GITHUB_TOKEN=github_pat_... \
   go test -tags=integration -run 'TestIntegration_FreeTier|TestIntegration_ListModels' \
   ./components/model/copilot/...
 
+# Copilot Fusion (undocumented /auto protocol; skips if unavailable):
+COPILOT_INTEGRATION=1 COPILOT_FUSION=1 GITHUB_TOKEN=ghp_... \
+  go test -tags=integration -run 'TestIntegration_Fusion' \
+  ./components/model/copilot/...
+
 # Run with a logging proxy to debug:
 COPILOT_INTEGRATION=1 GITHUB_COPILOT_TOKEN=gho_... COPILOT_API_URL=http://127.0.0.1:8080 \
   go test -tags=integration -run 'TestIntegration' ./components/model/copilot/...
@@ -417,10 +478,11 @@ Tests cover:
 - Temperature matrix across model families
 - Reasoning effort values
 - Streaming for reasoning and standard models
-- Endpoint routing (gpt-5.4-nano → /responses, gpt-4.1 → /chat/completions)
+- Endpoint routing (gpt-5.4-nano → /responses, gpt-4.1 → /chat/completions, grok-4.7/gpt-6-sol → /responses)
 - Disabled model handling (skipped until enablement lands)
 - Auto-detect base URL acceptance tests (require `GITHUB_TOKEN`; skipped for `github_pat_`)
 - Direct-bearer free-tier tests (require `COPILOT_FREE_TIER=1` + `github_pat_` token)
+- Copilot Fusion end-to-end (`COPILOT_FUSION=1`; skips when `/auto` is unavailable)
 
 **Note:** Free-tier tests require a fine-grained PAT (`github_pat_...`). The classic
 acceptance tests (`TestIntegration_AutoDetectBaseURL`, `TestIntegration_ResolveCopilotToken`,
@@ -552,6 +614,12 @@ The returned `ModelInfo` includes:
 - `SupportedEndpoints` (e.g. `["/chat/completions", "/responses"]`)
 - `State` (`"enabled"` or `"disabled"`)
 - `ModelPickerEnabled` (whether the model in the picker)
+
+The catalog now includes the new families (`gpt-6-*` / `gpt-5.6-*`, `grok-*`,
+`mai-code-*`, `kimi-*`, and `fusion`) and is **authoritative**: when cached, it
+drives endpoint routing, temperature omission, session-token acquisition, and
+reasoning-effort validation. Without a cache, a declarative fallback table plus
+a legacy model-ID heuristic are used (see `model_capabilities.go`).
 
 All models are returned (including disabled and non-picker models). Filter
 by `State` or `ModelPickerEnabled` in your own code as needed.

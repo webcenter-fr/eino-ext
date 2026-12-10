@@ -47,11 +47,29 @@ func newIntegrationModel(t *testing.T, modelID string) *CopilotModel {
 	return m
 }
 
+// skipIfModelUnavailable skips the test when the account/plan does not serve
+// modelID, so integration runs on smaller plans do not fail on unavailable
+// models. It fails for any other error.
+func skipIfModelUnavailable(t *testing.T, modelID string, err error) {
+	t.Helper()
+	msg := strings.ToLower(err.Error())
+	for _, needle := range []string{"model_not_supported", "not supported", "not available", "402", "403", "404"} {
+		if strings.Contains(msg, needle) {
+			t.Skipf("model %s not available on this account: %v", modelID, err)
+		}
+	}
+	t.Fatalf("Generate for %s: %v", modelID, err)
+}
+
 func parseFamily(modelID string) string {
 	lower := strings.ToLower(modelID)
 	switch {
+	case strings.HasPrefix(lower, "gpt-6"), strings.HasPrefix(lower, "gpt-5.6"):
+		return "reasoning-gpt5"
 	case strings.HasPrefix(lower, "gpt-5"):
 		return "reasoning-gpt5"
+	case strings.HasPrefix(lower, "grok-"), strings.HasPrefix(lower, "mai-code-"), strings.HasPrefix(lower, "kimi-"):
+		return "omit"
 	case strings.HasPrefix(lower, "claude-"):
 		return "claude"
 	case strings.HasPrefix(lower, "gemini-"):
@@ -88,6 +106,19 @@ func getTestTemperatures(family string) []struct {
 		}{
 			{temp: float32Ptr(0.0), wantErr: false},
 			{temp: float32Ptr(0.5), wantErr: false},
+			{temp: float32Ptr(1.0), wantErr: false},
+		}
+	case "omit":
+		// Grok accepts temperature; MAI Code / Kimi omit it (the provider drops
+		// any configured value). Either way a configured temperature does not
+		// produce a temperature error.
+		return []struct {
+			temp    *float32
+			wantErr bool
+			errMsg  string
+		}{
+			{temp: nil, wantErr: false},
+			{temp: float32Ptr(0.0), wantErr: false},
 			{temp: float32Ptr(1.0), wantErr: false},
 		}
 	case "standard":
@@ -356,6 +387,19 @@ func TestIntegration_ListModels(t *testing.T) {
 			t.Error("no Claude models found in model list")
 		}
 	}
+
+	// New model families are logged (not hard-failed) because account/plan
+	// availability varies.
+	for _, want := range []string{"gpt-6-sol", "gpt-5.6-sol", "grok-4.7", "fusion"} {
+		present := false
+		for _, mi := range models {
+			if mi.ID == want {
+				present = true
+				break
+			}
+		}
+		t.Logf("new model %s present in catalog: %v", want, present)
+	}
 }
 
 // TestIntegration_ModelsTemperatures runs the model × temperature matrix.
@@ -367,11 +411,18 @@ func TestIntegration_ModelsTemperatures(t *testing.T) {
 	type modelCase struct {
 		modelID string
 		family  string
+		// tolerant skips (rather than fails) when the account/model rejects the
+		// request, for new families whose live behaviour is plan-dependent.
+		tolerant bool
 	}
 	cases := []modelCase{
 		// Reasoning GPT-5
 		{modelID: "gpt-5-mini", family: "reasoning-gpt5"},
 		{modelID: "gpt-5.4-nano", family: "reasoning-gpt5"},
+		// Reasoning GPT-6 / GPT-5.6 (new)
+		{modelID: "gpt-6-sol", family: "reasoning-gpt5", tolerant: true},
+		// Grok — Responses-only (new)
+		{modelID: "grok-4.7", family: "omit", tolerant: true},
 		// Standard OpenAI
 		{modelID: "gpt-4.1", family: "standard"},
 		{modelID: "gpt-4o", family: "standard"},
@@ -399,6 +450,9 @@ func TestIntegration_ModelsTemperatures(t *testing.T) {
 
 				if tc.wantErr {
 					if err == nil {
+						if mc.tolerant {
+							t.Skipf("expected a temperature error for %s but the model accepted it", mc.modelID)
+						}
 						t.Errorf("expected error containing %q, got nil", tc.errMsg)
 					} else if !strings.Contains(err.Error(), tc.errMsg) {
 						t.Errorf("expected error containing %q, got: %v", tc.errMsg, err)
@@ -406,6 +460,9 @@ func TestIntegration_ModelsTemperatures(t *testing.T) {
 					return
 				}
 				if err != nil {
+					if mc.tolerant {
+						skipIfModelUnavailable(t, mc.modelID, err)
+					}
 					t.Fatalf("Generate: %v", err)
 				}
 				if msg == nil {
@@ -515,6 +572,36 @@ func TestIntegration_EndpointRouting(t *testing.T) {
 			t.Error("expected non-empty content")
 		}
 		t.Logf("gpt-4.1 response: %q", truncate(msg.Content, 50))
+	})
+
+	t.Run("grok-4.7_responses", func(t *testing.T) {
+		m := newIntegrationModel(t, "grok-4.7")
+		ctx := context.Background()
+		msg, err := m.Generate(ctx, []*schema.Message{
+			{Role: schema.User, Content: "Hi"},
+		}, model.WithMaxTokens(10))
+		if err != nil {
+			skipIfModelUnavailable(t, "grok-4.7", err)
+		}
+		if msg.Content == "" {
+			t.Error("expected non-empty content")
+		}
+		t.Logf("grok-4.7 response: %q", truncate(msg.Content, 50))
+	})
+
+	t.Run("gpt-6-sol_responses", func(t *testing.T) {
+		m := newIntegrationModel(t, "gpt-6-sol")
+		ctx := context.Background()
+		msg, err := m.Generate(ctx, []*schema.Message{
+			{Role: schema.User, Content: "Hi"},
+		}, model.WithMaxTokens(10))
+		if err != nil {
+			skipIfModelUnavailable(t, "gpt-6-sol", err)
+		}
+		if msg.Content == "" {
+			t.Error("expected non-empty content")
+		}
+		t.Logf("gpt-6-sol response: %q", truncate(msg.Content, 50))
 	})
 }
 

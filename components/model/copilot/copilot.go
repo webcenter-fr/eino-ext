@@ -62,6 +62,7 @@ type Config struct {
 	Temperature          *float32        `validate:"omitempty,gte=0,lte=2" jsonschema:"description=Sampling temperature (0 to 2)"`
 	MaxCompletionTokens  *int            `validate:"omitempty,gte=1" jsonschema:"description=Upper bound on generated tokens"`
 	ReasoningEffort      ReasoningEffort `validate:"omitempty" jsonschema:"description=Reasoning effort: none, minimal, low, medium, high, xhigh, max"`
+	FusionTier           FusionTier      `validate:"omitempty,oneof=standard high max" jsonschema:"description=Copilot Fusion tier: standard, high, or max (used with Model=fusion)"`
 	ForceChatCompletions bool            `validate:"omitempty" jsonschema:"description=Force chat/completions endpoint even for models that would use /responses"`
 	SessionToken         string          `validate:"omitempty" jsonschema:"description=Pre-obtained Copilot model session token (JWT)"`
 	Logger               *logrus.Entry   `validate:"omitempty" jsonschema:"-"`

@@ -134,17 +134,22 @@ func doSessionRequest(ctx context.Context, baseURL, copilotToken string, modelHi
 	return &sresp, nil
 }
 
-// needsSessionToken reports whether a model requires a session token.
-// GPT-5+ models (both /chat/completions and /responses endpoints) need one.
-// Claude and Gemini models work via /chat/completions without a session token;
-// the session endpoint does not currently return Claude/Gemini models in its
-// available_models list.
+// needsSessionToken reports whether a model requires a session token. GPT-N
+// (N>=5) models (both /chat/completions and /responses endpoints) need one, as
+// do the declarative-table additions (GPT-6/GPT-5.6, Grok, MAI Code, Kimi,
+// Fusion). Claude and Gemini models work via /chat/completions without a
+// session token; the session endpoint does not currently return Claude/Gemini
+// models in its available_models list.
 func needsSessionToken(modelID string) bool {
 	if modelID == "" {
 		return false
 	}
-	if strings.HasPrefix(modelID, "gpt-5") {
+	id := strings.ToLower(strings.TrimSpace(modelID))
+	if gptModelNumber(id) >= 5 {
 		return true
+	}
+	if r, ok := lookupRule(id); ok {
+		return r.NeedsSessionToken
 	}
 	return false
 }

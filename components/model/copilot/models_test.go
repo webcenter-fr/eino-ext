@@ -314,3 +314,90 @@ func TestListModelsVisionViaMediaTypes(t *testing.T) {
 		t.Error("expected vision support via media types")
 	}
 }
+
+// TestListModelsNewModels verifies that the new model families (Fusion, GPT-6,
+// Grok) parse into ModelInfo with their supported_endpoints and reasoning
+// capabilities, so the catalog can drive routing decisions for them.
+func TestListModelsNewModels(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(copilotModelsResponse{
+			Data: []copilotModelData{
+				{
+					ID:                 "fusion",
+					Name:               "Copilot Fusion",
+					ModelPickerEnabled: true,
+					SupportedEndpoints: []string{"/chat/completions", "/responses"},
+					Policy:             copilotModelPolicy{State: "enabled"},
+					Capabilities: copilotModelCapabilities{
+						Family:   "fusion",
+						Supports: copilotModelSupports{ToolCalls: true, Streaming: true, AdaptiveThinking: flexibleBool{Set: true, Value: true}},
+					},
+				},
+				{
+					ID:                 "gpt-6-sol",
+					Name:               "GPT-6 Sol",
+					ModelPickerEnabled: true,
+					SupportedEndpoints: []string{"/responses"},
+					Policy:             copilotModelPolicy{State: "enabled"},
+					Capabilities: copilotModelCapabilities{
+						Family: "gpt-6",
+						Supports: copilotModelSupports{
+							ToolCalls:       true,
+							Streaming:       true,
+							ReasoningEffort: []string{"minimal", "low", "medium", "high"},
+						},
+					},
+				},
+				{
+					ID:                 "grok-4.7",
+					Name:               "Grok 4.7",
+					ModelPickerEnabled: true,
+					SupportedEndpoints: []string{"/responses"},
+					Policy:             copilotModelPolicy{State: "enabled"},
+					Capabilities: copilotModelCapabilities{
+						Family: "grok",
+						Supports: copilotModelSupports{
+							ToolCalls:       true,
+							Streaming:       true,
+							ReasoningEffort: []string{"low", "medium", "high"},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	models, err := ListModels(ctx, "token", srv.URL, 5*time.Second)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(models) != 3 {
+		t.Fatalf("expected 3 models, got %d", len(models))
+	}
+
+	fusion := models[0]
+	if fusion.ID != "fusion" || !fusion.SupportsReasoning {
+		t.Errorf("fusion: ID=%q SupportsReasoning=%v, want fusion/true", fusion.ID, fusion.SupportsReasoning)
+	}
+	if len(fusion.SupportedEndpoints) != 2 {
+		t.Errorf("fusion: expected 2 supported_endpoints, got %v", fusion.SupportedEndpoints)
+	}
+
+	gpt6 := models[1]
+	if gpt6.ID != "gpt-6-sol" || !gpt6.SupportsReasoning {
+		t.Errorf("gpt-6-sol: ID=%q SupportsReasoning=%v, want gpt-6-sol/true", gpt6.ID, gpt6.SupportsReasoning)
+	}
+	if len(gpt6.ReasoningEfforts) != 4 {
+		t.Errorf("gpt-6-sol: expected 4 reasoning efforts, got %v", gpt6.ReasoningEfforts)
+	}
+	if len(gpt6.SupportedEndpoints) != 1 || gpt6.SupportedEndpoints[0] != "/responses" {
+		t.Errorf("gpt-6-sol: expected [/responses], got %v", gpt6.SupportedEndpoints)
+	}
+
+	grok := models[2]
+	if grok.ID != "grok-4.7" || !grok.SupportsReasoning {
+		t.Errorf("grok-4.7: ID=%q SupportsReasoning=%v, want grok-4.7/true", grok.ID, grok.SupportsReasoning)
+	}
+}
