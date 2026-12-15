@@ -11,7 +11,8 @@ eino tools for querying Prometheus metrics via the
   token auth. Bearer takes priority over Basic.
 - **TLS** — optional `TLSSkipVerify` for self-signed certificates.
 - **Output limiting** — all tools support Go RE2 regex filters on result JSON.
-  List tools support pagination.
+  There is no pagination: each result set is complete in one call, so narrow
+  the query instead of paging.
 - **Read-only** — Prometheus metrics/targets tools are read-only; this
   component exposes no write tools. Alert management lives in the dedicated
   `components/tool/alertmanager` package.

@@ -89,8 +89,13 @@ type AlertPaginate struct {
 }
 
 type alertPaginateToken struct {
-	PaginateToken int `json:"paginateToken"`
+	PaginateToken int    `json:"paginateToken"`
+	Note          string `json:"note,omitempty"`
 }
+
+// nextPageNote makes the pagination token self-explanatory: it is appended as
+// the last element of the result list and is easy to miss otherwise.
+const nextPageNote = "More results available. Call this tool again with paginate.paginateToken set to this value to retrieve the next page."
 
 // paginateWindow computes the [start, end) slice window for client-side index
 // pagination of alert listings. It decodes the opaque paginate token when
@@ -124,7 +129,7 @@ func nextPageToken(end, total int) json.RawMessage {
 	if end >= total {
 		return nil
 	}
-	return json.RawMessage(marshal.MustMarshal(alertPaginateToken{PaginateToken: end}))
+	return json.RawMessage(marshal.MustMarshal(alertPaginateToken{PaginateToken: end, Note: nextPageNote}))
 }
 
 // receiverNames flattens the receiver list of an alert into a plain []string.

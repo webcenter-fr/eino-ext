@@ -139,6 +139,24 @@ listed there **MUST honor `dryRun=true` as a no-side-effect preview** — the
 safety gate treats dry-run as always-safe, so a tool that mutates during dry-run
 would let an unconfirmed model call bypass the gate.
 
+**Discovery and not-found recovery.** List tool descriptions carry the discovery
+rules: set a scope identifier (`namespace`, `project`) only when it is confirmed,
+omit it to search all scopes, and follow `paginateToken` / `page` until the
+result set is complete or the goal is met. When a named resource is not found,
+the read paths return an actionable error instead of the raw API message:
+
+- a missing namespace is reported as such (with close namespace names) before
+  the resource name is blamed — `describe`, `list`, `pod_log` and the
+  `pod_exec` dry-run all use it;
+- close names are listed (containment, shared prefix, bounded
+  Damerau-Levenshtein distance; capped at 20) with a retry hint;
+- when nothing resembles the requested name, the error states what was searched
+  and points at the list tool, so the agent can discover the identifier itself.
+
+`toolutil.CloseMatches` / `toolutil.NotFoundWithCandidatesError` back these
+errors. Write tools keep the same rule: the candidate search only runs in
+`dryRun=true`, never during an actual execution.
+
 ---
 
 ## 4. Safety / approval / mutation machinery
@@ -736,7 +754,7 @@ type SupervisorConfig struct {
 | `checkup` | connectivity/RBAC probe result types; every component ships `Check()` | `Result{Component, Instance, Status, Error, Message}`, `Results`, `StatusOK/Error/Limited`, `DependencyFailed`, `Merge`, `OK()`, `JSON()` |
 | `safety` | safety primitives (§4.1) | `ShouldGateWithAuthorization`, `ExecutionAuthorizer`, `WithExecutionAuthorized`, `AuditSink`, `CELPolicy`, `CheckOwnership` |
 | `confirm` | per-tool confirmation gate (§4.2) | `RequireConfirmationCtx`, `RequireConfirmationForActionCtx` |
-| `toolutil` | shared tool helpers | `NotFoundError(kind, name, known)`, `EmptyJSONUnmarshaler[T]()`, `SortedKeys[V]` |
+| `toolutil` | shared tool helpers | `NotFoundError(kind, name, known)`, `CloseMatches(name, known, limit)`, `NotFoundWithCandidatesError(kind, name, scope, candidates, searched, nextStep)`, `MaxCandidates`, `EmptyJSONUnmarshaler[T]()`, `SortedKeys[V]` |
 | `filter` | regex + JSON-selector filtering for tool output | `CompileMatcher(pattern)`, `Matcher`, `Selector`, `Compile(pattern)` |
 | `marshal` | JSON marshaling helpers | `MustMarshal(v)`, `Outputs(outputs)` |
 | `strutil` | string helpers | `Truncate`, `StripMarkdownFences`, `ExtractJSONBlock` |

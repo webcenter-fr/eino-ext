@@ -1,6 +1,10 @@
 ** How to limit output (IMPORTANT) **
-Always narrow the query to avoid large responses:
-- Set `namespace` whenever you know it.
+Narrow the query with confirmed identifiers, and discover the rest:
+- Set `namespace` only when the name is confirmed. If you are unsure, omit it to
+  list across all namespaces and discover the namespace in the results.
+- To find a namespace or a workload, list `Namespace` without a namespace, or
+  list `Pod` without a namespace and use `filter` on the project or workload
+  name.
 - Use `labelsSelector` (e.g. 'app=nginx,env=prod') to target resources.
 - Use `filter` to keep only matching resources. It accepts either a JSON object
   selector (e.g. '{"status.conditions[].reason":"NotSupported"}') — all keys must
@@ -10,6 +14,8 @@ Always narrow the query to avoid large responses:
   NOT support lookahead (?=...)/(?!...), lookbehind (?<=...)/(?<!...), or
   backreferences — such patterns return an error. Prefer the selector for
   field-value filters; prefer simple alternations (e.g. 'app-.*|web-.*') for regex.
-- Use `paginate.pageSize` (default 50) and the returned `paginateToken` to page
-  through large result sets instead of requesting everything at once.
-  The `paginateToken` is returned as the last element of the result list.
+- To collect a large result set, follow `paginateToken` yourself: call this tool
+  again with `paginate.paginateToken` set to the returned token, until no token
+  is returned or until you have what you need. The token is the last element of
+  the result list and carries a `note` when more results are available. Do not
+  stop at the first page when the goal needs the full set.

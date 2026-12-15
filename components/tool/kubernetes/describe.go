@@ -10,6 +10,7 @@ import (
 	"github.com/cloudwego/eino/components/tool/utils"
 	"github.com/goccy/go-json"
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/validate"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
@@ -119,6 +120,9 @@ func (t *DescribeTool) Invoke(ctx context.Context, params *DescribeParams) (stri
 
 	o, err := c.Resource(resolved.GVR).Namespace(namespace).Get(ctx, params.Name, metav1.GetOptions{})
 	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return "", t.missingResourceError(ctx, params.Cluster, resolved, namespace, params.Name, err)
+		}
 		return "", errors.Wrapf(err, "failed to get %s/%s", resolved.GVK.Kind, params.Name)
 	}
 

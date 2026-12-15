@@ -136,7 +136,8 @@ The read tool accepts an optional `filter` parameter (Go RE2 regex) applied
 against each alert's JSON representation. Only matching results are returned.
 
 It also supports pagination: set `paginate.pageSize` and pass the returned
-`paginateToken` to fetch subsequent pages.
+`paginateToken` to fetch subsequent pages. The token is the last element of the
+result list, alongside a `note` explaining how to use it.
 
 ## Breaking changes
 

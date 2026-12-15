@@ -7,6 +7,9 @@ eino tools for interacting with ArgoCD servers via their REST API (grpc-gateway)
 - **goargocdclient** — uses the `github.com/disaster37/goargocdclient` library for type-safe ArgoCD API interactions.
 - **Authentication** — token or username/password auth via `goargocdclient` options. Tokens can be created externally via `argocd account generate-token`.
 - **Multi-instance** — supports a map of named ArgoCD instances, matching the kubernetes tool pattern.
+- **Actionable not-found errors** — `application_describe` lists close
+  application names (typos and transpositions included) when ArgoCD returns
+  404, and points at `argocd_application_list` when nothing matches.
 - **TLS** — configurable via `goargocdclient.WithInsecure()` option; secure by default.
 
 ## Configuration
