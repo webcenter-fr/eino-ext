@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"emperror.dev/errors"
 	"github.com/go-playground/validator/v10"
@@ -30,6 +31,12 @@ func get() *validator.Validate {
 		// Report fields by their JSON name (the same name the LLM sends in a
 		// tool call) instead of the Go struct field, so error messages refer
 		// to parameters the caller actually recognizes.
+		// Register the Go duration validator used by component and library
+		// Config timeouts (e.g. validate:"omitempty,duration").
+		_ = v.RegisterValidation("duration", func(field validator.FieldLevel) bool {
+			_, err := time.ParseDuration(field.Field().String())
+			return err == nil
+		})
 		v.RegisterTagNameFunc(func(fld reflect.StructField) string {
 			tag := strings.SplitN(fld.Tag.Get("json"), ",", 2)[0]
 			if tag == "" || tag == "-" {

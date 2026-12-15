@@ -1,0 +1,37 @@
+{
+  "runtime": {
+    "javaVersion": "17.0.9",
+    "javaHome": "/usr/lib/jvm/java-17",
+    "scalaVersion": "2.12.18"
+  },
+  "sparkProperties": [
+    ["spark.app.name", "etl-daily"],
+    ["spark.sql.shuffle.partitions", "200"],
+    ["spark.hadoop.fs.s3a.secret.key", "SHHH-S3"],
+    ["spark.kubernetes.authenticate.driver.serviceAccountName", "spark"]
+  ],
+  "hadoopProperties": [
+    ["fs.defaultFS", "hdfs://namenode:8020"]
+  ],
+  "systemProperties": [
+    ["java.vm.name", "OpenJDK 64-Bit Server VM"]
+  ],
+  "metricsProperties": [
+    ["*.sink.servlet.class", "org.apache.spark.metrics.sink.MetricsServlet"]
+  ],
+  "classpathEntries": [
+    ["spark-core", "file:/opt/spark/jars/spark-core.jar"]
+  ],
+  "resourceProfiles": [
+    {
+      "id": 0,
+      "executorResources": {
+        "cores": {"resourceName": "cores", "amount": 2},
+        "memory": {"resourceName": "memory", "amount": 4096}
+      },
+      "taskResources": {
+        "cpus": {"resourceName": "cpus", "amount": 1}
+      }
+    }
+  ]
+}

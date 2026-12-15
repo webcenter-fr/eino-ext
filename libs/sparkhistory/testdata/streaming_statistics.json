@@ -1,0 +1,16 @@
+{
+  "startTime": "2024-01-31T12:00:00.000GMT",
+  "batchDuration": 5000,
+  "numReceivers": 2,
+  "numActiveReceivers": 1,
+  "numInactiveReceivers": 1,
+  "numTotalCompletedBatches": 100,
+  "numRetainedCompletedBatches": 50,
+  "numActiveBatches": 1,
+  "numProcessedRecords": 10000,
+  "numReceivedRecords": 12000,
+  "avgInputRate": 12.5,
+  "avgSchedulingDelay": 100,
+  "avgProcessingTime": 2000,
+  "avgTotalDelay": 2100
+}

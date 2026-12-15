@@ -19,7 +19,7 @@
 
 ```
 components/   eino component abstractions + project-specific extensions
-  tool/       tool families (kubernetes, argocd, prometheus, grafana, …)
+  tool/       tool families (kubernetes, argocd, prometheus, grafana, sparkhistory, …)
   model/      model components (copilot, chatmodel, …)
   middleware/ adk middlewares (safety, contextopt, promptenhance, agentattr)  ← project extension
   memory/     conversation history (memory, session, runner, file, opensearch)
@@ -28,7 +28,7 @@ components/   eino component abstractions + project-specific extensions
 callbacks/    callbacks.Handler implementations (activity, log, oteltrace)
 libs/         shared, non-component support libraries
   toolkit/    cross-cutting helpers (safety, confirm, validate, filter, …)
-  contentcomp costtrack  counter  docid  modelsdev  otelmetrics
+  contentcomp costtrack counter docid modelsdev otelmetrics sparkhistory
   promptenhance  summarizer
 ```
 
@@ -127,6 +127,7 @@ layers: `cluster` for kubernetes, `instance` for argocd / prometheus / grafana /
 | `kubernetes` | `cluster` | cluster_list, list, describe, pod_log | pod_exec, resource_create, resource_patch, resource_delete, resource_apply |
 | `argocd` | `instance` | instance_list, application_list/describe, certificate_list, cluster_list/describe, project_list/describe, repository_list/describe | application_create, application_delete, application_sync |
 | `prometheus` | `instance` | instance_list, metric, target_list | — (none) |
+| `sparkhistory` | `instance` | instance_list, application_list/describe, job, stage_list/diagnose, task_list, executor_list, sql_list/describe, environment, streaming | — (none) |
 | `grafana` | `instance` | instance_list, dashboard, datasource, query, dashboard_validate | dashboard_write |
 | `github` | `instance` | instance_list, issue_list/get, pr_list/get, org_repo_list, repo_search, repo_clone, repo_pull, file_read, file_search, file_list, file_write, file_edit, file_delete, file_copy, file_move, branch_checkout, status, diff | branch_create, release_create, issue_create/comment, pr_create/comment/review/suggest_change/request_reviewers, repo_settings_update, webhook_upsert, commit_push |
 
@@ -156,6 +157,83 @@ the read paths return an actionable error instead of the raw API message:
 `toolutil.CloseMatches` / `toolutil.NotFoundWithCandidatesError` back these
 errors. Write tools keep the same rule: the candidate search only runs in
 `dryRun=true`, never during an actual execution.
+
+### 3.1 `sparkhistory` — read-only Spark History Server family
+
+`components/tool/sparkhistory` exposes 12 invokable tools over a host-configured
+Spark History Server (SHS). All HTTP behavior belongs to the standalone
+`libs/sparkhistory` client: the component carries normalization, bounds,
+redaction and presentation, not a second transport.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant A as Agent
+    participant T as sparkhistory tools
+    participant N as normalization / bounds / redaction
+    participant L as libs/sparkhistory.API
+    participant R as Resty v2.17.2
+    participant S as Spark History Server /api/v1
+
+    A->>T: application_list(instance, filters)
+    T->>L: ListApplications(ApplicationQuery)
+    L->>R: GET /applications?limit=scanLimit
+    R->>S: fixed GET path + validated identifiers
+    S-->>R: bounded JSON
+    R-->>L: buffered body (uncompressed cap)
+    L-->>T: []ApplicationInfo (raw DTO)
+    T->>N: newest-first sort, local filter, limits
+    N-->>A: compact JSON + meta counters
+```
+
+Design points:
+
+- **Two layers, one transport.** `libs/sparkhistory` owns `Config`, `API`,
+  Resty setup, path construction, `SparkTimestamp`, typed `APIError` and the raw
+  SHS v1 DTOs. The eino component embeds `sparkhistoryclient.Config`, builds one
+  client per sorted instance name and adds only `MaxPlanCharacters`,
+  `MaxTextCharacters`, `MaxSQLNodes`.
+- **Read-only by construction.** Every request is a `GET` to a fixed
+  `/api/v1` path; identifiers must match
+  `^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$`, numeric IDs are non-negative, and
+  `WriteToolNames()` is an allocated empty slice. Redirects are not followed and
+  no retry/debug/CURL logging exists.
+- **Auth precedence.** Fixed headers, then forced
+  `Accept: application/json`, then Basic when configured, then Bearer last.
+  Resty applies Basic before token, so Bearer wins; fixed `Authorization`
+  headers are overridden. No Kerberos/SPNEGO: use an authenticating reverse
+  proxy.
+- **Bounds before parsing.** `SetResponseBodyLimit(int)` caps the
+  **uncompressed** body (default 16 MiB, max 64 MiB). `SetDoNotParseResponse`,
+  `SetOutput`, `SetResult` and `SetError` are deliberately unused because they
+  would bypass the cap or hide transport errors. Oversize maps to
+  `ErrorKindResponseTooLarge`; partial bodies are never decoded.
+- **Tool taxonomy.** Discovery (`instance_list`, `application_list`,
+  `application_describe`), failure evidence (`job`, `stage_list`,
+  `stage_diagnose`, `task_list`), resources/configuration (`executor_list`,
+  `environment`), SQL plans (`sql_list`, `sql_describe`) and DStreams
+  (`streaming`). Application and stage attempts are distinct identifiers;
+  application `completed` is not success.
+- **Pagination.** Applications have no offset API: `scanLimit` bounds the scan,
+  `scanLimitReached` is a heuristic. Tasks and SQL expose `nextOffset` only when
+  the raw SHS page is full, so one empty final page is possible. SQL filtering
+  is page-local; pagination follows raw rows.
+- **Diagnosis.** `stage_diagnose` issues at most four sequential calls: the
+  stage attempt with summaries, a `taskSummary` fallback only when the embedded
+  distribution is absent (404 = pending, `source: none`), then `-runtime`
+  success and failed samples. Quantiles are zipped by index with warnings for
+  short arrays; ratios are `null` on zero/missing denominators; failure groups
+  are sample-scoped.
+- **Redaction and errors.** Remote error bodies, normalized configuration,
+  task/stage/streaming error text, SQL descriptions/plans/metrics and
+  environment values pass through `libs/toolkit/redact` (`Text`, `Literals`,
+  `Map`, `IsSensitiveKey`) and per-field caps. 401/403 use fixed messages with
+  no body. `IsHTTPStatus` / `IsResponseBodyTooLarge` avoid string matching.
+- **Comparisons without fan-out.** There is no compare tool. The agent repeats
+  the deterministic calls for each side, aligns attempt/workload scope, fixed
+  quantiles and units, and compares AQE initial/final views only when explicit
+  `== Initial Plan ==` / `== Final Plan ==` markers exist.
+
 
 ---
 
@@ -758,6 +836,7 @@ type SupervisorConfig struct {
 | `filter` | regex + JSON-selector filtering for tool output | `CompileMatcher(pattern)`, `Matcher`, `Selector`, `Compile(pattern)` |
 | `marshal` | JSON marshaling helpers | `MustMarshal(v)`, `Outputs(outputs)` |
 | `strutil` | string helpers | `Truncate`, `StripMarkdownFences`, `ExtractJSONBlock` |
+| `redact` | generic best-effort secret redaction shared by tool components: key matching, recursive JSON redaction, configured literal scrubbing, URL/JDBC/query text scrubbing | `Placeholder`, `IsSensitiveKey`, `JSON`, `Map`, `Literals`, `Text` |
 | `kretry` | retry helper for transient Kubernetes API errors | `Retry(ctx, fn)`, `Do(ctx, backoff, fn)`, `IsTransient(err)`, `DefaultBackoff` |
 | `fileutil` | filesystem safety helpers (path validation, symlink rejection CWE-59/22, binary detection, `.git` exclusion) | `ValidateRelativePath`, `ResolveSymlinkSafe`, `IsWithinPath`, `IsBinary`, `RejectDotGitPath`, `ValidateRootDir`, `CopyDir`, `WalkDirFiles`, `SanitizePathSegment`, `SessionDirName`, `SweepStaleDirs` |
 | `egress` | policy-driven HTTP/HTTPS egress proxy — « local network forbidden by default » (RFC1918, IPv6 ULA, link-local, loopback, CGNAT, unspecified and cloud-metadata blocks) with allowlist; for Dagger containers | `Policy{AllowHosts, AllowCIDRs, AllowLocalNetwork, DefaultDeny}`, `Policy.Allows(host, ip)`, `Policy.ProxyEnv(proxyURL)`, `NewProxy(ctx, pol)`, `Proxy.Serve(ctx, ln)`, `Proxy.Addr`, `Proxy.EnvVars` |
@@ -824,6 +903,7 @@ Other `libs/`:
 | `modelsdev` | models.dev catalog + pricer — §7.3 |
 | `otelmetrics` | OTel metrics scope — §7.5 |
 | `promptenhance` | prompt rewriting with a small model (kilocode « Enhance Prompt »): `NewEnhancer(ctx, *Config)`, `Enhancer.Enhance/EnhanceInContext`; escapes `<context>`/`<draft>` delimiters and strips control chars from embedded content |
+| `sparkhistory` | standalone read-only Spark History Server REST client (Resty v2.17.2): exported `Config`/`API`, raw SHS v1 DTOs, `SparkTimestamp`, typed `APIError` — §3.1 and §14.9 |
 | `summarizer` | `Summarizer` interface + `SummarizerFunc` — §6.4 |
 
 ### 10.2 Egress enforcement (host-tunnel proxy)
@@ -1132,3 +1212,40 @@ Session/agent attribution is read from the ctx (`activity.WithSession`,
   `user_id` when scoped, capped at `MaxMemoriesPerRetrieve`; memories are
   injected as a marked system message (`NewMemoryContextMessage`) before the
   first system message (or prepended).
+
+### 14.9 Inside `libs/sparkhistory`: bounded REST reads and quantile alignment
+
+`Client.getJSON` is the single transport entry point: it derives a per-request
+`context.WithTimeout`, applies validated path parameters and `url.Values`
+query parameters, and calls Resty's `Get`. Resty buffers and closes the body
+with the uncompressed limit enforced; on success `getJSON` unmarshals
+`Response.Body()` itself with `goccy/go-json`, so an empty, HTML or malformed
+success body becomes `ErrorKindDecode` rather than a zero-value success.
+
+```mermaid
+flowchart LR
+    REQ["getJSON(operation, template,<br/>pathParams, query)"] --> CTX["context.WithTimeout"]
+    CTX --> GET["Resty GET (normal buffered parse)"]
+    GET -->|ErrResponseBodyTooLarge| BIG["ErrorKindResponseTooLarge"]
+    GET -->|ErrAutoRedirectDisabled| RED["ErrorKindRedirect"]
+    GET -->|transport / cancel| TRANS["ErrorKindTransport (cause preserved)"]
+    GET -->|2xx| DEC["json.Unmarshal(Response.Body())"]
+    GET -->|4xx/5xx| HTTP["ErrorKindHTTP + scrubbed 512-rune body"]
+    DEC -->|invalid| DECERR["ErrorKindDecode (no payload echo)"]
+    DEC -->|valid| OUT["raw DTO"]
+```
+
+The component never sees a decoded payload without bounds: `MaxResponseBytes`
+is the hard memory guard, `MaxSQLNodes` / `MaxPlanCharacters` /
+`MaxTextCharacters` cap presentation, and `MaxPlanCharacters` applies
+independently to the full plan and to each AQE view. `splitAQEPlanViews` scans
+raw lines for `== Initial Plan ==` / `== Final Plan ==` (optionally `+`/`-`
+diff-prefixed), joins repeated sections of one kind in encounter order, and
+leaves an absent view nil rather than substituting the full plan.
+
+`quantilesFromDistribution` aligns SHS's `quantiles` array with each metric
+array by index. A missing metric stays nil without a warning; a present metric
+whose array is shorter keeps its aligned values and appends one warning naming
+the metric. `positiveRatio` returns nil unless both operands exist and the
+denominator is strictly positive, which keeps JSON free of `NaN`/`Inf` and
+prevents a zero denominator from reading as "no skew".
