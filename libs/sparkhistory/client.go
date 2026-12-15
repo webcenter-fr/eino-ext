@@ -9,6 +9,7 @@
 package sparkhistory
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"net/http"
@@ -317,7 +318,7 @@ func (c *Client) getJSON(ctx context.Context, operation, pathTemplate string, pa
 	}
 
 	body := response.Body()
-	if len(strings.TrimSpace(string(body))) == 0 {
+	if len(bytes.TrimSpace(body)) == 0 {
 		return decodeError(operation, errors.New("empty response body"))
 	}
 	if err := json.Unmarshal(body, out); err != nil {

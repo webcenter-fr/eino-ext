@@ -170,10 +170,15 @@ func (c *Client) classifyRequestError(operation string, err error) *APIError {
 	}
 }
 
-// httpError builds an APIError from a non-2xx response.
+// httpError builds an APIError from a non-2xx response. The raw body is capped
+// before its string conversion so a large error body is never fully materialized
+// as a string only to be truncated again by sanitize.
 func (c *Client) httpError(operation string, statusCode int, body []byte) *APIError {
 	apiErr := &APIError{Kind: ErrorKindHTTP, Operation: operation, StatusCode: statusCode}
 	if statusCode != http.StatusUnauthorized && statusCode != http.StatusForbidden {
+		if len(body) > maxRawErrorBodyBytes {
+			body = body[:maxRawErrorBodyBytes]
+		}
 		apiErr.Body = c.scrub.sanitize(string(body))
 	}
 	return apiErr

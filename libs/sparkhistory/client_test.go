@@ -3,6 +3,7 @@ package sparkhistory
 import (
 	"compress/gzip"
 	"context"
+	"encoding/base64"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -390,6 +391,30 @@ func TestClientContextDeadlineAndCancellation(t *testing.T) {
 	})
 }
 
+func TestClientBasicAuthSecretsNeverAppearInErrors(t *testing.T) {
+	t.Parallel()
+
+	const (
+		username = "user-sentinel"
+		password = "pass-sentinel"
+	)
+	basic := base64.StdEncoding.EncodeToString([]byte(username + ":" + password))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte("echo Authorization: Basic " + basic + " user " + username + " pass " + password))
+	}))
+	t.Cleanup(server.Close)
+
+	client, err := NewClient(context.Background(), Config{URL: server.URL, Username: username, Password: password})
+	require.NoError(t, err)
+
+	_, err = client.Version(context.Background())
+	require.Error(t, err)
+	for _, sentinel := range []string{username, password, basic, "Basic " + basic} {
+		assert.NotContains(t, err.Error(), sentinel)
+	}
+}
+
 func TestClientDoesNotRetry(t *testing.T) {
 	t.Parallel()
 
@@ -423,6 +448,32 @@ func TestClientRejectsOversizedErrorBody(t *testing.T) {
 	_, err = client.Version(context.Background())
 	require.Error(t, err)
 	assert.True(t, IsResponseBodyTooLarge(err))
+}
+
+func TestClientLargeErrorBodyIsCappedAndRedacted(t *testing.T) {
+	t.Parallel()
+
+	const secret = "BEARER-SENTINEL-XYZ"
+	// An error body well beyond the raw snippet cap but below the response
+	// body limit: it must be capped before redaction and never echoed in full.
+	body := strings.Repeat("padding ", 1024) + "Bearer " + secret + " " + strings.Repeat("tail", 2048)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(server.Close)
+
+	client, err := NewClient(context.Background(), Config{URL: server.URL, BearerToken: secret})
+	require.NoError(t, err)
+
+	_, err = client.Version(context.Background())
+	require.Error(t, err)
+	assert.True(t, IsHTTPStatus(err, http.StatusInternalServerError))
+	assert.NotContains(t, err.Error(), secret)
+	assert.NotContains(t, err.Error(), "tail", "content beyond the snippet window is dropped")
+	// The snippet stays near the 512-rune cap: fixed message + at most 512
+	// runes of body plus the truncation marker.
+	assert.LessOrEqual(t, len([]rune(err.Error())), 512+128, "the rendered error stays near the snippet cap")
 }
 
 func TestClientTransportIsCloned(t *testing.T) {
