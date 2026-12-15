@@ -3,6 +3,7 @@ package grafana
 import (
 	"context"
 	"fmt"
+	"net/http"
 
 	"emperror.dev/errors"
 	"github.com/cloudwego/eino/components/tool"
@@ -102,6 +103,9 @@ func (t *DashboardTool) Invoke(ctx context.Context, params *DashboardParams) (re
 		// describe mode
 		body, err := c.GetDashboard(ctx, params.UID)
 		if err != nil {
+			if isHTTPStatus(err, http.StatusNotFound) {
+				return "", t.dashboardNotFoundError(ctx, c, params.UID)
+			}
 			return "", errors.Wrap(err, "failed to get dashboard")
 		}
 

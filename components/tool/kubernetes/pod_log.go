@@ -12,6 +12,7 @@ import (
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/filter"
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/validate"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -75,6 +76,9 @@ func (t *PodLogTool) Invoke(ctx context.Context, params *PodLogParams) (string, 
 	})
 	podLogs, err := req.Stream(ctx)
 	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return "", t.base.missingResourceError(ctx, params.Cluster, podResource, params.Namespace, params.Name, err)
+		}
 		return "", errors.Wrap(err, "failed to get pod logs")
 	}
 	defer func() { _ = podLogs.Close() }()
@@ -116,6 +120,9 @@ func (t *PodLogTool) InvokeAsStream(ctx context.Context, params *PodLogParams) (
 	})
 	podLogs, err := req.Stream(ctx)
 	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, t.base.missingResourceError(ctx, params.Cluster, podResource, params.Namespace, params.Name, err)
+		}
 		return nil, errors.Wrap(err, "failed to get pod logs")
 	}
 
@@ -162,11 +169,16 @@ func NewPodLogTool(ctx context.Context, configs Configs) (*PodLogTool, error) {
 	if err != nil {
 		return nil, err
 	}
+	dynamics, err := BuildClientDynamics(ctx, configs, nil)
+	if err != nil {
+		return nil, err
+	}
 
 	podLogTool := &PodLogTool{
 		base: &baseTool{
 			configs:       configs,
 			clientsets:    clientsets,
+			dynamics:      dynamics,
 			clients:       make(map[string]client.Client),
 			knownClusters: configs.GetClusterNames(),
 		},

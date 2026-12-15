@@ -11,6 +11,11 @@ dynamic clients.
 - **Deterministic kind resolution** — an optional `apiVersion` (or a
   `resource.group` kind) disambiguates kinds that exist in several API groups;
   a bare ambiguous kind returns an error listing the candidates.
+- **Actionable not-found errors** — `describe`, `list`, `pod_log`, and the
+  `pod_exec` dry-run report close namespace and resource names (typos,
+  transpositions, shared prefixes) and point at `kubernetes_list` when nothing
+  matches, so the agent can recover without guessing or asking the user.
+  Candidate search is bounded (3s, 4 pages) and never runs on an actual exec.
 - **Compact dry-run diffs** — patch/apply dry-run returns a unified `diff`
   (3 lines context, 64 KiB cap) alongside the full `wouldPatchTo`/`wouldApplyTo`.
 - **Field projection** — `describe` and `list` accept `fields` (dot paths) to

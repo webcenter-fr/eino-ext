@@ -111,6 +111,10 @@ func TestDashboardToolDescribe(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"dashboard":{"uid":"abc123","title":"Production Overview","panels":[{"id":1}]},"meta":{"folderUid":"folder-1","version":3}}`))
 	})
+	mux.HandleFunc("/api/search", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[{"id":1,"uid":"abc123","title":"Production Overview","type":"dash-db"}]`))
+	})
 	mux.HandleFunc("/api/dashboards/uid/nonexistent", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 		_, _ = w.Write([]byte(`{"message":"Dashboard not found"}`))
@@ -141,7 +145,16 @@ func TestDashboardToolDescribe(t *testing.T) {
 
 	t.Run("describe nonexistent uid", func(t *testing.T) {
 		_, err := tool.Invoke(context.Background(), &DashboardParams{Instance: "test", UID: "nonexistent"})
-		assert.Error(t, err)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "No close match among 1 dashboards")
+		assert.Contains(t, err.Error(), "grafana_dashboard")
+	})
+
+	t.Run("describe nonexistent uid with a close candidate", func(t *testing.T) {
+		_, err := tool.Invoke(context.Background(), &DashboardParams{Instance: "test", UID: "abc124"})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), `Grafana dashboard "abc124" not found`)
+		assert.Contains(t, err.Error(), "abc123 (Production Overview)")
 	})
 
 	t.Run("describe invalid exclude field", func(t *testing.T) {
@@ -162,6 +175,8 @@ func TestDashboardToolConstructor(t *testing.T) {
 	info, err := tool.Info(context.Background())
 	require.NoError(t, err)
 	assert.Equal(t, "grafana_dashboard", info.Name)
+	assert.Contains(t, info.Desc, "Use `paginate.pageSize`")
+	assert.Contains(t, info.Desc, "failed describe returns close UIDs and titles")
 }
 
 func TestDashboardParamsSearchInputLimits(t *testing.T) {

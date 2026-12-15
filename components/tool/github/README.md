@@ -174,6 +174,8 @@ tools, mw, err := github.NewAllToolsWithSafety(ctx, configs, &safety.Config{
 - **Confirmation gating**: The 12 GitHub API/branch/commit write tools (`github_branch_create`, `github_release_create`, `github_issue_create`, `github_issue_comment`, `github_pr_create`, `github_pr_comment`, `github_pr_review`, `github_pr_suggest_change`, `github_pr_request_reviewers`, `github_repo_settings_update`, `github_webhook_upsert`, `github_commit_push`) require `Confirmed=true` and host authorization (or `DryRun=true` to preview). Repository clone/pull and local file tools (`github_file_read`, `github_file_search`, `github_file_list`, `github_file_write`, `github_file_edit`, `github_file_delete`, `github_file_copy`, `github_file_move`, `github_branch_checkout`, `github_status`, `github_diff`) are not gated and execute without confirmation; they only mutate the local clone. `github_commit_push` is the single gated action that commits and pushes.
 - **Timeouts**: Every API call bounded by `Config.Timeout` (default 30s).
 - **Pagination caps**: List/search tools cap results to prevent resource exhaustion.
+  List tools fetch every page by default; `perPage` only controls the request
+  batch size, while `maxPages` deliberately caps the number of pages fetched.
 - **Copy size limits**: Directory copy/move is capped by `Config.MaxCopyBytes`
   (default 50MB); when the limit is exceeded, the partial destination is removed
   unless it pre-existed (a merged destination is left intact).
