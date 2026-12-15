@@ -120,6 +120,14 @@ func (t *ToolTestSuite) SetupSuite() {
 		_, _ = w.Write([]byte(`{"error": "not found", "message": "application not found"}`))
 	})
 
+	// Application not found with a close name in the list above (transposed
+	// "hpd" / "hdp"), used by the candidate-error test.
+	mux.HandleFunc("/api/v1/applications/kafka-hdp1", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"error": "not found", "message": "application not found"}`))
+	})
+
 	// Projects list
 	mux.HandleFunc("/api/v1/projects", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

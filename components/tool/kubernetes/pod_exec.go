@@ -17,6 +17,8 @@ import (
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/filter"
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/validate"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/remotecommand"
@@ -157,6 +159,23 @@ func (t *PodExecTool) dryRunPreview(params *PodExecParams) string {
 	)
 }
 
+// checkDryRunTarget verifies that the target pod exists before returning a
+// dry-run preview. Only dry runs call it: the candidate search is read-only and
+// must never run for an actual exec.
+func (t *PodExecTool) checkDryRunTarget(ctx context.Context, params *PodExecParams) error {
+	c, err := t.base.clientset(params.Cluster)
+	if err != nil {
+		return err
+	}
+	if _, err := c.CoreV1().Pods(params.Namespace).Get(ctx, params.Name, metav1.GetOptions{}); err != nil {
+		if apierrors.IsNotFound(err) {
+			return t.base.missingResourceError(ctx, params.Cluster, podResource, params.Namespace, params.Name, err)
+		}
+		return errors.Wrap(err, "failed to get pod")
+	}
+	return nil
+}
+
 // Invoke executes a command in a pod and returns the output as a single string (non-streaming).
 func (t *PodExecTool) Invoke(ctx context.Context, params *PodExecParams) (string, error) {
 	// Validate params and check blocklist (applies to both dry-run and real exec).
@@ -172,8 +191,11 @@ func (t *PodExecTool) Invoke(ctx context.Context, params *PodExecParams) (string
 		return "", err
 	}
 
-	// Dry-run: return a preview without executing.
+	// Dry-run: verify the target and return a preview without executing.
 	if params.DryRun {
+		if err := t.checkDryRunTarget(ctx, params); err != nil {
+			return "", err
+		}
 		return t.dryRunPreview(params), nil
 	}
 
@@ -264,8 +286,11 @@ func (t *PodExecTool) InvokeAsStream(ctx context.Context, params *PodExecParams)
 		return nil, err
 	}
 
-	// Dry-run: return a preview stream without executing.
+	// Dry-run: verify the target and return a preview stream without executing.
 	if params.DryRun {
+		if err := t.checkDryRunTarget(ctx, params); err != nil {
+			return nil, err
+		}
 		sr, sw := schema.Pipe[string](1)
 		sw.Send(t.dryRunPreview(params), nil)
 		sw.Close()
@@ -394,6 +419,10 @@ func NewPodExecTool(ctx context.Context, configs Configs) (*PodExecTool, error) 
 	if err != nil {
 		return nil, err
 	}
+	dynamics, err := BuildClientDynamics(ctx, configs, nil)
+	if err != nil {
+		return nil, err
+	}
 
 	bl, err := compileBlocklist(DefaultBlocklist)
 	if err != nil {
@@ -404,6 +433,7 @@ func NewPodExecTool(ctx context.Context, configs Configs) (*PodExecTool, error) 
 		base: &baseTool{
 			configs:              configs,
 			clientsets:           clientsets,
+			dynamics:             dynamics,
 			clients:              make(map[string]client.Client),
 			knownClusters:        configs.GetClusterNames(),
 			disallowedNamespaces: buildDisallowedNamespaces(configs),

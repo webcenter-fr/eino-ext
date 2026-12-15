@@ -13,6 +13,7 @@ import (
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/filter"
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/marshal"
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/validate"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -21,7 +22,12 @@ import (
 
 type paginateToken struct {
 	PaginateToken string `json:"paginateToken"`
+	Note          string `json:"note,omitempty"`
 }
+
+// nextPageNote makes the last result element self-explanatory: the pagination
+// token used to be easy to miss once appended after the resource objects.
+const nextPageNote = "More results available. Call this tool again with paginate.paginateToken set to this value to retrieve the next page."
 
 // offsetToken is the self-encoded pagination token used on the filtered path.
 type offsetToken struct {
@@ -117,6 +123,9 @@ func (t *ListTool) Invoke(ctx context.Context, params *ListParams) (string, erro
 
 		o, err := c.Resource(resolved.GVR).Namespace(namespace).List(ctx, listOpts)
 		if err != nil {
+			if apierrors.IsNotFound(err) && isMissingNamespace(err) {
+				return "", t.missingNamespaceError(ctx, params.Cluster, namespace)
+			}
 			return "", errors.Wrapf(err, "failed to list %s resources", resolved.GVK.Kind)
 		}
 
@@ -127,7 +136,12 @@ func (t *ListTool) Invoke(ctx context.Context, params *ListParams) (string, erro
 			return "", err
 		}
 		if tok != "" {
-			outputs = append(outputs, json.RawMessage(marshal.MustMarshal(paginateToken{PaginateToken: tok})))
+			outputs = append(outputs, json.RawMessage(marshal.MustMarshal(paginateToken{PaginateToken: tok, Note: nextPageNote})))
+		}
+		if len(outputs) == 0 {
+			if err := t.emptyNamespaceError(ctx, params.Cluster, namespace); err != nil {
+				return "", err
+			}
 		}
 		return marshal.Outputs(outputs)
 	}
@@ -156,6 +170,9 @@ func (t *ListTool) Invoke(ctx context.Context, params *ListParams) (string, erro
 		}
 		o, err := c.Resource(resolved.GVR).Namespace(namespace).List(ctx, listOpts)
 		if err != nil {
+			if apierrors.IsNotFound(err) && isMissingNamespace(err) {
+				return "", t.missingNamespaceError(ctx, params.Cluster, namespace)
+			}
 			return "", errors.Wrapf(err, "failed to list %s resources", resolved.GVK.Kind)
 		}
 		outputs = append(outputs, t.collectMatches(o, m, params.Fields)...)
@@ -176,7 +193,12 @@ func (t *ListTool) Invoke(ctx context.Context, params *ListParams) (string, erro
 	}
 	if pageSize > 0 && len(outputs) > pageSize {
 		outputs = append(outputs[:pageSize],
-			json.RawMessage(marshal.MustMarshal(paginateToken{encodeOffsetToken(offset + pageSize)})))
+			json.RawMessage(marshal.MustMarshal(paginateToken{PaginateToken: encodeOffsetToken(offset + pageSize), Note: nextPageNote})))
+	}
+	if len(outputs) == 0 {
+		if err := t.emptyNamespaceError(ctx, params.Cluster, namespace); err != nil {
+			return "", err
+		}
 	}
 	return marshal.Outputs(outputs)
 }

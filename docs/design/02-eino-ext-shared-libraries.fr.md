@@ -142,6 +142,26 @@ bord** — la porte de sûreté traite le dry-run comme toujours sûr, donc un o
 qui mutait pendant le dry-run permettrait à un appel non confirmé du modèle de
 contourner la porte.
 
+**Découverte et récupération « not found ».** Les descriptions des outils de
+liste portent les règles de découverte : ne renseigner un identifiant de
+portée (`namespace`, `project`) que s'il est confirmé, l'omettre pour chercher
+dans toutes les portées, et suivre `paginateToken` / `page` jusqu'à la fin du
+résultat ou jusqu'à satisfaction. Quand une ressource nommée est absente, les
+chemins de lecture renvoient une erreur actionnable plutôt que le message brut
+de l'API :
+
+- un namespace manquant est signalé comme tel (avec les noms proches) avant
+  d'incriminer le nom de la ressource — `describe`, `list`, `pod_log` et le
+  dry-run de `pod_exec` l'utilisent ;
+- les noms proches sont listés (inclusion, préfixe commun, distance de
+  Damerau-Levenshtein bornée ; plafond 20) avec une consigne de reprise ;
+- quand rien ne ressemble au nom demandé, l'erreur précise la portée cherchée et
+  pointe vers l'outil de liste, pour que l'agent découvre lui-même l'identifiant.
+
+`toolutil.CloseMatches` / `toolutil.NotFoundWithCandidatesError` portent ces
+erreurs. Les outils d'écriture gardent la même règle : la recherche de candidats
+ne s'exécute qu'en `dryRun=true`, jamais pendant une exécution réelle.
+
 ---
 
 ## 4. Machinerie de sûreté / approbation / mutation
@@ -753,7 +773,7 @@ type SupervisorConfig struct {
 | `checkup` | types de résultat de probe connectivité/RBAC ; chaque composant fournit `Check()` | `Result{Component, Instance, Status, Error, Message}`, `Results`, `StatusOK/Error/Limited`, `DependencyFailed`, `Merge`, `OK()`, `JSON()` |
 | `safety` | primitives de sûreté (§4.1) | `ShouldGateWithAuthorization`, `ExecutionAuthorizer`, `WithExecutionAuthorized`, `AuditSink`, `CELPolicy`, `CheckOwnership` |
 | `confirm` | porte de confirmation par outil (§4.2) | `RequireConfirmationCtx`, `RequireConfirmationForActionCtx` |
-| `toolutil` | helpers d'outils partagés | `NotFoundError(kind, name, known)`, `EmptyJSONUnmarshaler[T]()`, `SortedKeys[V]` |
+| `toolutil` | helpers d'outils partagés | `NotFoundError(kind, name, known)`, `CloseMatches(name, known, limit)`, `NotFoundWithCandidatesError(kind, name, scope, candidates, searched, nextStep)`, `MaxCandidates`, `EmptyJSONUnmarshaler[T]()`, `SortedKeys[V]` |
 | `filter` | filtrage regex + sélecteur JSON pour la sortie d'outils | `CompileMatcher(pattern)`, `Matcher`, `Selector`, `Compile(pattern)` |
 | `marshal` | helpers de marshaling JSON | `MustMarshal(v)`, `Outputs(outputs)` |
 | `strutil` | helpers de chaînes | `Truncate`, `StripMarkdownFences`, `ExtractJSONBlock` |

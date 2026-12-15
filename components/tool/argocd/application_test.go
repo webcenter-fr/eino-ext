@@ -179,6 +179,35 @@ func (t *ToolTestSuite) TestApplicationDescribe() {
 	assert.Error(t.T(), err)
 }
 
+func (t *ToolTestSuite) TestApplicationDescribeNotFoundCandidates() {
+	ctx := context.Background()
+
+	describeTool, err := NewApplicationDescribeTool(ctx, t.configs)
+	assert.NoError(t.T(), err)
+
+	_, err = describeTool.InvokableRun(ctx, `{"instance": "test", "name": "kafka-hdp1"}`)
+	assert.Error(t.T(), err)
+	assert.Contains(t.T(), err.Error(), `ArgoCD application "kafka-hdp1" not found`)
+	assert.Contains(t.T(), err.Error(), "Close matches: kafka-hpd1")
+
+	_, err = describeTool.InvokableRun(ctx, `{"instance": "test", "name": "non-existent"}`)
+	assert.Error(t.T(), err)
+	assert.Contains(t.T(), err.Error(), "No close match among 3 applications")
+	assert.Contains(t.T(), err.Error(), "argocd_application_list")
+}
+
+func (t *ToolTestSuite) TestApplicationListGuidance() {
+	ctx := context.Background()
+
+	listTool, err := NewApplicationListTool(ctx, t.configs)
+	assert.NoError(t.T(), err)
+
+	info, err := listTool.Info(ctx)
+	assert.NoError(t.T(), err)
+	assert.Contains(t.T(), info.Desc, "Set `project` only when it is confirmed")
+	assert.Contains(t.T(), info.Desc, "omit it to list all applications")
+}
+
 func (t *ToolTestSuite) TestApplicationSync() {
 	ctx := safety.WithExecutionAuthorized(context.Background(), "argocd_application_sync")
 

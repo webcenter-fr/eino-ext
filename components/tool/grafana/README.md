@@ -9,6 +9,9 @@ eino tools for interacting with Grafana instances via the HTTP API (v9+).
 - **Dashboard protection** — per-instance blocklist (UID, title prefix, folder, tag) prevents modification or deletion of protected dashboards.
 - **Safety** — the write tool enforces a dry-run/confirmed gate via `confirm.RequireConfirmationCtx`.
 - **Data source secrets redaction** — data source tools exclude top-level secrets and recursively redact sensitive `jsonData` keys. Data sources are read-only (no write tool).
+- **Actionable not-found errors** — describing an unknown dashboard UID lists
+  close UIDs and titles from `/api/search`, so the agent can retry without
+  asking the user for a UID it can discover itself.
 
 ## Configuration
 

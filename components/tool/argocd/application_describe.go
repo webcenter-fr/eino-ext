@@ -9,6 +9,7 @@ import (
 	"github.com/cloudwego/eino/components/tool/utils"
 	"github.com/disaster37/goargocdclient/api"
 	"github.com/goccy/go-json"
+	"github.com/webcenter-fr/eino-ext/libs/toolkit/toolutil"
 )
 
 const applicationDescribeDescription = `
@@ -57,6 +58,9 @@ func (t *ApplicationDescribeTool) Invoke(ctx context.Context, params *Applicatio
 		Project:      projectFilter(params.Project),
 	})
 	if err != nil {
+		if api.IsNotFound(err) {
+			return "", applicationNotFoundError(c, params)
+		}
 		return "", errors.Wrap(err, "failed to get application")
 	}
 
@@ -80,6 +84,58 @@ func (t *ApplicationDescribeTool) Invoke(ctx context.Context, params *Applicatio
 	}
 
 	return string(data), nil
+}
+
+// applicationNotFoundError enriches an ArgoCD 404 with close application names
+// so the agent can retry without a discovery round-trip through the supervisor.
+// The candidate search is a single unpaginated GET /api/v1/applications, bounded
+// in time by the client timeout: goargocdclient.New defaults to 30s unless the
+// configuration overrides it via goargocdclient.WithTimeout, and candidate
+// extraction is capped at toolutil.MaxCandidates.
+func applicationNotFoundError(c api.API, params *ApplicationDescribeParams) error {
+	const hint = "Call argocd_application_list to discover the exact application name."
+
+	resp, err := c.Application().List(&api.ApplicationListOptions{
+		AppNamespace: params.AppNamespace,
+		Project:      projectFilter(params.Project),
+	})
+	if err != nil {
+		return toolutil.NotFoundWithCandidatesError(
+			"ArgoCD application", params.Name, applicationScope(params), nil,
+			"The candidate search failed.", hint,
+		)
+	}
+
+	known := make([]string, 0, len(resp.Items))
+	for _, item := range resp.Items {
+		if item != nil && item.Name != "" {
+			known = append(known, item.Name)
+		}
+	}
+
+	if candidates := toolutil.CloseMatches(params.Name, known, toolutil.MaxCandidates); len(candidates) > 0 {
+		return toolutil.NotFoundWithCandidatesError(
+			"ArgoCD application", params.Name, applicationScope(params), candidates, "",
+			"Retry with the exact name from this list; if several could match the intent, ask the user which one to use.",
+		)
+	}
+
+	return toolutil.NotFoundWithCandidatesError(
+		"ArgoCD application", params.Name, applicationScope(params), nil,
+		fmt.Sprintf("No close match among %d applications.", len(known)), hint,
+	)
+}
+
+// applicationScope locates the application lookup in an error message.
+func applicationScope(params *ApplicationDescribeParams) string {
+	scope := ""
+	if params.Project != "" {
+		scope = fmt.Sprintf(" in project %q", params.Project)
+	}
+	if params.AppNamespace != "" {
+		scope += fmt.Sprintf(" in application namespace %q", params.AppNamespace)
+	}
+	return scope
 }
 
 // NewApplicationDescribeTool creates a new ApplicationDescribeTool.
