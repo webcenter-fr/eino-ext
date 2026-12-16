@@ -1,0 +1,29 @@
+{
+  "quantiles": [0.0, 0.5, 0.9, 0.95, 0.99, 1.0],
+  "duration": [1000, 2500, 5000, 6000, 9000, 12000],
+  "executorDeserializeTime": [1, 2, 3, 4, 5, 6],
+  "executorDeserializeCpuTime": [10, 20, 30, 40, 50, 60],
+  "executorRunTime": [900, 2400, 4900, 5900, 8900, 11900],
+  "executorCpuTime": [100, 200, 300, 400, 500, 600],
+  "resultSize": [1, 2, 3, 4, 5, 6],
+  "jvmGcTime": [0, 10, 20, 30, 40, 50],
+  "resultSerializationTime": [1, 1, 2, 2, 3, 3],
+  "gettingResultTime": [0, 0, 0, 0, 0, 0],
+  "schedulerDelay": [0, 1, 2, 3, 4, 5],
+  "peakExecutionMemory": [1, 2, 3, 4, 5, 6],
+  "memoryBytesSpilled": [0, 0, 1024, 2048, 4096, 8192],
+  "diskBytesSpilled": [0, 0, 2048, 4096, 8192, 16384],
+  "inputMetrics": {"bytesRead": [1, 2, 3, 4, 5, 6], "recordsRead": [1, 2, 3, 4, 5, 6]},
+  "outputMetrics": {"bytesWritten": [1, 2, 3, 4, 5, 6], "recordsWritten": [1, 2, 3, 4, 5, 6]},
+  "shuffleReadMetrics": {
+    "readBytes": [1, 2, 3, 4, 5, 6],
+    "readRecords": [1, 2, 3, 4, 5, 6],
+    "remoteBlocksFetched": [1, 2, 3, 4, 5, 6],
+    "localBlocksFetched": [1, 2, 3, 4, 5, 6],
+    "fetchWaitTime": [1, 2, 3, 4, 5, 6],
+    "remoteBytesRead": [1, 2, 3, 4, 5, 6],
+    "remoteBytesReadToDisk": [1, 2, 3, 4, 5, 6],
+    "totalBlocksFetched": [1, 2, 3, 4, 5, 6]
+  },
+  "shuffleWriteMetrics": {"writeBytes": [1, 2, 3, 4, 5, 6], "writeRecords": [1, 2, 3, 4, 5, 6], "writeTime": [1, 2, 3, 4, 5, 6]}
+}

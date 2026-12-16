@@ -1,0 +1,63 @@
+[
+  {
+    "taskId": 17,
+    "index": 17,
+    "attempt": 0,
+    "partitionId": 17,
+    "launchTime": "2024-01-31T12:41:00.000GMT",
+    "resultFetchStart": null,
+    "duration": 9000,
+    "executorId": "2",
+    "host": "worker-2.local",
+    "status": "success",
+    "taskLocality": "PROCESS_LOCAL",
+    "speculative": false,
+    "accumulatorUpdates": [],
+    "errorMessage": null,
+    "schedulerDelay": 5,
+    "gettingResultTime": 0,
+    "executorLogs": {"stdout": "http://worker-2:8081/logs/stdout"},
+    "taskMetrics": {
+      "executorDeserializeTime": 3,
+      "executorDeserializeCpuTime": 30,
+      "executorRunTime": 8900,
+      "executorCpuTime": 500,
+      "resultSize": 6,
+      "jvmGcTime": 40,
+      "resultSerializationTime": 3,
+      "memoryBytesSpilled": 4096,
+      "diskBytesSpilled": 8192,
+      "peakExecutionMemory": 6,
+      "inputMetrics": {"bytesRead": 5, "recordsRead": 5},
+      "outputMetrics": {"bytesWritten": 5, "recordsWritten": 5},
+      "shuffleReadMetrics": {
+        "remoteBlocksFetched": 5,
+        "localBlocksFetched": 5,
+        "fetchWaitTime": 5,
+        "remoteBytesRead": 5,
+        "remoteBytesReadToDisk": 5,
+        "localBytesRead": 5,
+        "recordsRead": 5
+      },
+      "shuffleWriteMetrics": {"bytesWritten": 5, "writeTime": 5, "recordsWritten": 5}
+    }
+  },
+  {
+    "taskId": 18,
+    "index": 18,
+    "attempt": 1,
+    "partitionId": 18,
+    "launchTime": "2024-01-31T12:42:00.000GMT",
+    "duration": 12000,
+    "executorId": "3",
+    "host": "worker-3.local",
+    "status": "failed",
+    "taskLocality": "NODE_LOCAL",
+    "speculative": true,
+    "accumulatorUpdates": [],
+    "errorMessage": "java.lang.OutOfMemoryError: Java heap space",
+    "schedulerDelay": 0,
+    "gettingResultTime": 0,
+    "taskMetrics": null
+  }
+]

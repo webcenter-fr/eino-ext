@@ -1,0 +1,32 @@
+[
+  {
+    "batchId": 2,
+    "batchTime": "2024-01-31T12:10:00.000GMT",
+    "status": "processing",
+    "batchDuration": 5000,
+    "inputSize": 100,
+    "schedulingDelay": null,
+    "processingTime": null,
+    "totalDelay": null,
+    "numActiveOutputOps": 1,
+    "numCompletedOutputOps": 0,
+    "numFailedOutputOps": 0,
+    "numTotalOutputOps": 1,
+    "firstFailureReason": null
+  },
+  {
+    "batchId": 1,
+    "batchTime": "2024-01-31T12:05:00.000GMT",
+    "status": "completed",
+    "batchDuration": 5000,
+    "inputSize": 200,
+    "schedulingDelay": 10,
+    "processingTime": 3000,
+    "totalDelay": 3010,
+    "numActiveOutputOps": 0,
+    "numCompletedOutputOps": 1,
+    "numFailedOutputOps": 0,
+    "numTotalOutputOps": 1,
+    "firstFailureReason": null
+  }
+]
