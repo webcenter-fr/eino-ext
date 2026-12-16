@@ -1,0 +1,44 @@
+[
+  {
+    "id": "application_1700000000000_0001",
+    "name": "etl-daily",
+    "coresGranted": 8,
+    "maxCores": 16,
+    "coresPerExecutor": 2,
+    "memoryPerExecutorMB": 4096,
+    "unknownAppField": true,
+    "attempts": [
+      {
+        "attemptId": "1",
+        "startTime": "2024-01-31T12:34:56.789GMT",
+        "endTime": "2024-01-31T13:00:00.000GMT",
+        "lastUpdated": "2024-01-31T13:00:01.000GMT",
+        "duration": 1503200,
+        "sparkUser": "spark",
+        "completed": true,
+        "appSparkVersion": "3.5.6",
+        "unknownAttemptField": "ignored"
+      }
+    ]
+  },
+  {
+    "id": "application_1700000000000_0002",
+    "name": "etl-daily",
+    "coresGranted": null,
+    "maxCores": null,
+    "coresPerExecutor": null,
+    "memoryPerExecutorMB": null,
+    "attempts": [
+      {
+        "attemptId": null,
+        "startTime": "2024-02-01T00:00:00.000GMT",
+        "endTime": "1970-01-01T00:00:00.000GMT",
+        "lastUpdated": "2024-02-01T00:05:00.000GMT",
+        "duration": 300000,
+        "sparkUser": "other",
+        "completed": false,
+        "appSparkVersion": "3.5.6"
+      }
+    ]
+  }
+]

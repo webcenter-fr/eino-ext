@@ -1,0 +1,26 @@
+[
+  {
+    "streamId": 1,
+    "streamName": "kafka-receiver",
+    "isActive": true,
+    "executorId": "2",
+    "executorHost": "worker-2.local",
+    "lastErrorTime": null,
+    "lastErrorMessage": null,
+    "lastError": null,
+    "avgEventRate": 100.5,
+    "eventRates": [[1706700000000, 100.5], [1706700005000, 99.5]]
+  },
+  {
+    "streamId": 0,
+    "streamName": "socket-receiver",
+    "isActive": false,
+    "executorId": null,
+    "executorHost": null,
+    "lastErrorTime": "2024-01-31T12:20:00.000GMT",
+    "lastErrorMessage": "Connection refused: token=SHHH-STREAM",
+    "lastError": "java.net.ConnectException",
+    "avgEventRate": null,
+    "eventRates": []
+  }
+]

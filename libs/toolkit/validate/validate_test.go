@@ -217,3 +217,19 @@ func TestStruct_NilPointer(t *testing.T) {
 		t.Fatal("expected error for nil pointer with required fields, got nil")
 	}
 }
+
+func TestStructDurationTag(t *testing.T) {
+	type config struct {
+		Timeout string `validate:"omitempty,duration"`
+	}
+
+	if err := Struct(&config{Timeout: "30s"}); err != nil {
+		t.Fatalf("valid duration rejected: %v", err)
+	}
+	if err := Struct(&config{Timeout: ""}); err != nil {
+		t.Fatalf("empty optional duration rejected: %v", err)
+	}
+	if err := Struct(&config{Timeout: "soon"}); err == nil {
+		t.Fatal("invalid duration accepted")
+	}
+}

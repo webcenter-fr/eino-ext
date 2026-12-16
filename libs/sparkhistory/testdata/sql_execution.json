@@ -1,0 +1,33 @@
+{
+  "id": 7,
+  "status": "COMPLETED",
+  "description": "SELECT * FROM events",
+  "planDescription": "== Physical Plan ==\nAdaptiveSparkPlan isFinalPlan=false\n+- Exchange hashpartitioning(id, 200)\n   +- HashAggregate\n      +- Scan parquet events",
+  "submissionTime": "2024-01-31T12:45:00.000GMT",
+  "duration": 12345,
+  "runningJobIds": [3, 1],
+  "successJobIds": [2],
+  "failedJobIds": [],
+  "nodes": [
+    {
+      "nodeId": 5,
+      "nodeName": "Scan parquet",
+      "wholeStageCodegenId": null,
+      "metrics": [{"name": "number of output rows", "value": "1,000"}]
+    },
+    {
+      "nodeId": 2,
+      "nodeName": "HashAggregate",
+      "wholeStageCodegenId": 1,
+      "metrics": [{"name": "peak memory", "value": "2.0 MiB"}, {"name": "number of output rows", "value": "500"}]
+    },
+    {
+      "nodeId": 1,
+      "nodeName": "AdaptiveSparkPlan",
+      "wholeStageCodegenId": null,
+      "metrics": []
+    }
+  ],
+  "edges": [{"fromId": 1, "toId": 2}, {"fromId": 2, "toId": 5}],
+  "unknownSqlField": "ignored"
+}
