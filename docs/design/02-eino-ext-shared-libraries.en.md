@@ -615,6 +615,12 @@ Three layers:
    `ReasoningID`), tool input deltas (with a `CallID`), step end with finish
    reason + usage + cost. When the gateway reports no usage, the
    `TokenCounter` fallback estimates tokens (marked `Estimated: true`).
+   Cache accounting flows end to end:
+   `usage.PromptTokenDetails.CacheWriteTokens` (provider) → `convUsage` →
+   `Tokens.Cache.Write` → `Pricer.Cost` (cache-write rate) → `libs/costtrack`
+   totals and metrics. Both cache counters are provider-reported only: when the
+   usage details are absent they stay `0`, and the `TokenCounter` fallback never
+   invents cache values.
    Session/agent attribution comes from the context: `activity.WithSession(ctx, id)`,
    `activity.WithAgent(ctx, name)`, `activity.WithAgentMeta(ctx, AgentMeta{Name, Model, Description})`
    (see `middleware/agentattr`).

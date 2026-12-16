@@ -45,6 +45,10 @@ func TestResponsesNonStreaming(t *testing.T) {
 				InputTokens:  10,
 				OutputTokens: 5,
 				TotalTokens:  15,
+				InputTokensDetails: &responsesInputTokDetails{
+					CachedTokens:     4,
+					CacheWriteTokens: 6,
+				},
 			},
 		}
 		_ = json.NewEncoder(w).Encode(resp)
@@ -73,6 +77,13 @@ func TestResponsesNonStreaming(t *testing.T) {
 	}
 	if msg.ResponseMeta.FinishReason != "stop" {
 		t.Errorf("expected finish_reason 'stop', got %q", msg.ResponseMeta.FinishReason)
+	}
+	usage := msg.ResponseMeta.Usage
+	if usage == nil {
+		t.Fatal("expected usage")
+	}
+	if usage.PromptTokenDetails.CachedTokens != 4 || usage.PromptTokenDetails.CacheWriteTokens != 6 {
+		t.Errorf("expected cache read=4 write=6, got %+v", usage.PromptTokenDetails)
 	}
 }
 
@@ -268,7 +279,7 @@ func TestResponsesStreamingSSE(t *testing.T) {
 			`data: {"type":"response.created","response":{"id":"resp-1"}}`,
 			`data: {"type":"response.output_text.delta","delta":"Hello"}`,
 			`data: {"type":"response.output_text.delta","delta":" world"}`,
-			`data: {"type":"response.completed","response":{"id":"resp-1","usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}}`,
+			`data: {"type":"response.completed","response":{"id":"resp-1","usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15,"input_tokens_details":{"cached_tokens":4,"cache_write_tokens":6}}}}`,
 		} {
 			_, _ = fmt.Fprintf(w, "%s\n\n", line)
 			flusher.Flush()
@@ -292,15 +303,25 @@ func TestResponsesStreamingSSE(t *testing.T) {
 	defer sr.Close()
 
 	var gotContent string
+	var lastUsage *schema.TokenUsage
 	for {
 		msg, err := sr.Recv()
 		if err != nil {
 			break
 		}
 		gotContent += msg.Content
+		if msg.ResponseMeta != nil && msg.ResponseMeta.Usage != nil {
+			lastUsage = msg.ResponseMeta.Usage
+		}
 	}
 	if gotContent != "Hello world" {
 		t.Errorf("expected 'Hello world', got %q", gotContent)
+	}
+	if lastUsage == nil {
+		t.Fatal("expected streamed usage")
+	}
+	if lastUsage.PromptTokenDetails.CachedTokens != 4 || lastUsage.PromptTokenDetails.CacheWriteTokens != 6 {
+		t.Errorf("expected cache read=4 write=6, got %+v", lastUsage.PromptTokenDetails)
 	}
 }
 
@@ -683,5 +704,285 @@ func TestResponsesStreamingWithModelOverride(t *testing.T) {
 	}
 	if gotModel != "gpt-5" {
 		t.Errorf("expected request model 'gpt-5', got %q", gotModel)
+	}
+}
+
+func TestResponsesUsageToTokenUsageCacheDetails(t *testing.T) {
+	tests := []struct {
+		name      string
+		usage     *responsesUsage
+		wantRead  int
+		wantWrite int
+	}{
+		{
+			name:  "nil input details stay zero",
+			usage: &responsesUsage{InputTokens: 10},
+		},
+		{
+			name:     "cache read only",
+			usage:    &responsesUsage{InputTokens: 10, InputTokensDetails: &responsesInputTokDetails{CachedTokens: 4}},
+			wantRead: 4,
+		},
+		{
+			name:      "cache read and write",
+			usage:     &responsesUsage{InputTokens: 10, InputTokensDetails: &responsesInputTokDetails{CachedTokens: 4, CacheWriteTokens: 6}},
+			wantRead:  4,
+			wantWrite: 6,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := responsesUsageToTokenUsage(tt.usage)
+			if got.PromptTokens != 10 {
+				t.Errorf("PromptTokens = %d, want 10", got.PromptTokens)
+			}
+			if got.PromptTokenDetails.CachedTokens != tt.wantRead {
+				t.Errorf("CachedTokens = %d, want %d", got.PromptTokenDetails.CachedTokens, tt.wantRead)
+			}
+			if got.PromptTokenDetails.CacheWriteTokens != tt.wantWrite {
+				t.Errorf("CacheWriteTokens = %d, want %d", got.PromptTokenDetails.CacheWriteTokens, tt.wantWrite)
+			}
+		})
+	}
+}
+
+func TestResponsesImageSourcePrecedence(t *testing.T) {
+	imgURL := "https://example.com/img.png"
+	fileID := "file-abc123"
+	b64 := "aGVsbG8="
+
+	tests := []struct {
+		name string
+		img  *schema.MessageInputImage
+		want map[string]string
+	}{
+		{
+			name: "file id only emits file_id",
+			img:  &schema.MessageInputImage{MessagePartCommon: schema.MessagePartCommon{FileID: &fileID}},
+			want: map[string]string{"type": "input_image", "file_id": fileID},
+		},
+		{
+			name: "url wins over file id",
+			img:  &schema.MessageInputImage{MessagePartCommon: schema.MessagePartCommon{URL: &imgURL, FileID: &fileID}},
+			want: map[string]string{"type": "input_image", "image_url": imgURL},
+		},
+		{
+			name: "base64 wins over file id",
+			img:  &schema.MessageInputImage{MessagePartCommon: schema.MessagePartCommon{Base64Data: &b64, MIMEType: "image/png", FileID: &fileID}},
+			want: map[string]string{"type": "input_image", "image_url": "data:image/png;base64," + b64},
+		},
+		{
+			name: "nil image keeps empty image_url",
+			img:  nil,
+			want: map[string]string{"type": "input_image", "image_url": ""},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := responsesInputImage(tt.img)
+			if len(got) != len(tt.want) {
+				t.Fatalf("got %v, want %v", got, tt.want)
+			}
+			for k, v := range tt.want {
+				if got[k] != v {
+					t.Errorf("part[%q] = %q, want %q (full: %v)", k, got[k], v, got)
+				}
+			}
+		})
+	}
+}
+
+// TestBuildResponsesRequestFileIDValidation covers the pre-flight validation of
+// provider file references on the /responses path.
+func TestBuildResponsesRequestFileIDValidation(t *testing.T) {
+	fileID := "file-abc123"
+	emptyFileID := ""
+	imgURL := "https://example.com/img.png"
+
+	tests := []struct {
+		name    string
+		in      []*schema.Message
+		wantErr string
+	}{
+		{
+			name: "file id only is accepted",
+			in:   imageOnlyMessage(&schema.MessageInputImage{MessagePartCommon: schema.MessagePartCommon{FileID: &fileID}}),
+		},
+		{
+			name:    "empty file id only is rejected",
+			in:      imageOnlyMessage(&schema.MessageInputImage{MessagePartCommon: schema.MessagePartCommon{FileID: &emptyFileID}}),
+			wantErr: "must not be empty",
+		},
+		{
+			name: "empty file id is ignored when a url is present",
+			in:   imageOnlyMessage(&schema.MessageInputImage{MessagePartCommon: schema.MessagePartCommon{URL: &imgURL, FileID: &emptyFileID}}),
+		},
+	}
+
+	m, err := newTestModel("http://127.0.0.1:0", "test-token")
+	if err != nil {
+		t.Fatalf("newTestModel: %v", err)
+	}
+	m.cfg.Model = "gpt-5"
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req, buildErr := m.buildResponsesRequest(tt.in)
+			if tt.wantErr != "" {
+				if buildErr == nil {
+					t.Fatalf("expected error containing %q, got nil", tt.wantErr)
+				}
+				if !strings.Contains(buildErr.Error(), tt.wantErr) {
+					t.Fatalf("error = %q, want it to contain %q", buildErr.Error(), tt.wantErr)
+				}
+				return
+			}
+			if buildErr != nil {
+				t.Fatalf("unexpected error: %v", buildErr)
+			}
+			if len(req.Input) == 0 {
+				t.Fatal("expected at least one input item")
+			}
+		})
+	}
+}
+
+// TestResponsesStreamedToolCallRoundTrip exercises the framework stream
+// concatenation at the provider boundary: the streamed tool-call item ID and the
+// cache-write usage must survive schema.ConcatMessages, and the item ID must be
+// re-emitted when the concatenated assistant message is sent back.
+func TestResponsesStreamedToolCallRoundTrip(t *testing.T) {
+	tokenVal := "test-token"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/responses") {
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "streaming not supported", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+
+		for _, line := range []string{
+			`data: {"type":"response.created","response":{"id":"resp-1"}}`,
+			`data: {"type":"response.output_item.added","item":{"id":"fc_1","type":"function_call","name":"search"}}`,
+			`data: {"type":"response.function_call_arguments.delta","item":{"id":"fc_1","call_id":"call_1"},"delta":"{\"q\":"}`,
+			`data: {"type":"response.function_call_arguments.delta","item":{"id":"fc_1"},"delta":"\"go\"}"}`,
+			`data: {"type":"response.output_item.done","item":{"id":"fc_1","type":"function_call"}}`,
+			`data: {"type":"response.completed","response":{"id":"resp-1","usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15,"input_tokens_details":{"cached_tokens":4,"cache_write_tokens":6}}}}`,
+			`data: [DONE]`,
+		} {
+			_, _ = fmt.Fprintf(w, "%s\n\n", line)
+			flusher.Flush()
+		}
+	}))
+	defer srv.Close()
+
+	m, err := newTestModel(srv.URL, tokenVal)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	m.cfg.Model = "gpt-5"
+
+	sr, err := m.Stream(context.Background(), []*schema.Message{
+		{Role: schema.User, Content: "search the docs"},
+	})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	defer sr.Close()
+
+	var chunks []*schema.Message
+	for {
+		msg, recvErr := sr.Recv()
+		if recvErr != nil {
+			break
+		}
+		chunks = append(chunks, msg)
+	}
+	if len(chunks) == 0 {
+		t.Fatal("expected streamed chunks")
+	}
+
+	concat, err := schema.ConcatMessages(chunks)
+	if err != nil {
+		t.Fatalf("ConcatMessages: %v", err)
+	}
+	if len(concat.ToolCalls) != 1 {
+		t.Fatalf("expected 1 tool call after concat, got %d", len(concat.ToolCalls))
+	}
+	tc := concat.ToolCalls[0]
+	if tc.ID != "call_1" || tc.Function.Name != "search" || tc.Function.Arguments != `{"q":"go"}` {
+		t.Fatalf("unexpected concatenated tool call: %+v", tc)
+	}
+	if got, _ := tc.Extra["copilot_item_id"].(string); got != "fc_1" {
+		t.Fatalf("copilot_item_id after concat = %q, want %q (extra=%v)", got, "fc_1", tc.Extra)
+	}
+	if concat.ResponseMeta == nil || concat.ResponseMeta.Usage == nil {
+		t.Fatal("expected usage after concat")
+	}
+	if concat.ResponseMeta.Usage.PromptTokenDetails.CacheWriteTokens != 6 {
+		t.Errorf("CacheWriteTokens after concat = %d, want 6", concat.ResponseMeta.Usage.PromptTokenDetails.CacheWriteTokens)
+	}
+
+	// Round-trip: the concatenated assistant message must carry the item ID back
+	// into the next request.
+	req, err := m.buildResponsesRequest([]*schema.Message{
+		{Role: schema.User, Content: "search the docs"},
+		concat,
+	})
+	if err != nil {
+		t.Fatalf("buildResponsesRequest: %v", err)
+	}
+	var found bool
+	for _, item := range req.Input {
+		if item.Type == "function_call" {
+			found = true
+			if item.ID != "fc_1" {
+				t.Errorf("function_call item ID = %q, want %q", item.ID, "fc_1")
+			}
+			if item.CallID != "call_1" {
+				t.Errorf("function_call call_id = %q, want %q", item.CallID, "call_1")
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("expected a function_call input item, got %+v", req.Input)
+	}
+}
+
+// TestValidateImageFileIDSupportNilInput guards the validation walk against nil
+// messages, images and text parts.
+func TestValidateImageFileIDSupportNilInput(t *testing.T) {
+	tests := []struct {
+		name string
+		in   []*schema.Message
+	}{
+		{name: "nil message", in: []*schema.Message{nil}},
+		{name: "nil image", in: []*schema.Message{{
+			Role: schema.User,
+			UserInputMultiContent: []schema.MessageInputPart{
+				{Type: schema.ChatMessagePartTypeImageURL},
+			},
+		}}},
+		{name: "text part is ignored", in: []*schema.Message{{
+			Role: schema.User,
+			UserInputMultiContent: []schema.MessageInputPart{
+				{Type: schema.ChatMessagePartTypeText, Text: "hi"},
+			},
+		}}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := validateImageFileIDSupport(tt.in, false); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
 	}
 }

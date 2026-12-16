@@ -92,6 +92,50 @@ func TestHandlerChatModelStepEndedTokens(t *testing.T) {
 	if se.Finish != "stop" || se.Tokens.Input != 10 || se.Tokens.Output != 5 {
 		t.Fatalf("unexpected step.ended: %+v", se)
 	}
+	if se.Tokens.Cache.Read != 0 || se.Tokens.Cache.Write != 0 {
+		t.Fatalf("cache tokens without provider details = %+v, want zero", se.Tokens.Cache)
+	}
+}
+
+// TestHandlerChatModelStepEndedCacheTokens proves provider-reported cache
+// read/write counts reach both the emitted event and the pricer input.
+func TestHandlerChatModelStepEndedCacheTokens(t *testing.T) {
+	b := mustBus(t, Config{})
+	t.Cleanup(func() { _ = b.Close() })
+	ch, unsub := b.Subscribe(context.Background(), "s", "")
+	t.Cleanup(unsub)
+	ctx := WithSession(context.Background(), "s")
+
+	pricer := &stubPricer{Price: 0.25}
+	h := NewHandlerWithConfig(b, WithPricer(pricer))
+	info := &callbacks.RunInfo{Component: components.ComponentOfChatModel, Type: "gpt-5"}
+	out := &model.CallbackOutput{
+		Message: &schema.Message{Role: schema.Assistant, Content: "x", ResponseMeta: &schema.ResponseMeta{FinishReason: "stop"}},
+		TokenUsage: &model.TokenUsage{
+			PromptTokens:       10,
+			CompletionTokens:   5,
+			PromptTokenDetails: model.PromptTokenDetails{CachedTokens: 4, CacheWriteTokens: 6},
+		},
+	}
+	h.OnEnd(ctx, info, out)
+
+	var stepEnd *Event
+	for _, e := range collect(t, ch, 2) {
+		e := e
+		if e.Type == TypeStepEnded {
+			stepEnd = &e
+		}
+	}
+	if stepEnd == nil {
+		t.Fatal("no step.ended emitted")
+	}
+	se := stepEnd.Data.(StepEnded)
+	if se.Tokens.Cache.Read != 4 || se.Tokens.Cache.Write != 6 {
+		t.Fatalf("step.ended cache tokens = %+v, want read=4 write=6", se.Tokens.Cache)
+	}
+	if pricer.lastTok.Cache.Read != 4 || pricer.lastTok.Cache.Write != 6 {
+		t.Fatalf("pricer cache tokens = %+v, want read=4 write=6", pricer.lastTok.Cache)
+	}
 }
 
 // stubPricer is a test Pricer that always returns Price, recording the last
@@ -317,6 +361,64 @@ func TestHandlerChatModelStreaming(t *testing.T) {
 				t.Fatalf("want accumulated 'hello', got %q", te.Text)
 			}
 		}
+	}
+}
+
+// TestHandlerChatModelStreamingCacheTokensFromResponseMeta covers the streaming
+// path where usage is carried by Message.ResponseMeta.Usage instead of
+// model.CallbackOutput.TokenUsage, so convUsage must retain both cache fields.
+func TestHandlerChatModelStreamingCacheTokensFromResponseMeta(t *testing.T) {
+	b := mustBus(t, Config{})
+	t.Cleanup(func() { _ = b.Close() })
+	ch, unsub := b.Subscribe(context.Background(), "s", "")
+	t.Cleanup(unsub)
+	ctx := WithSession(context.Background(), "s")
+
+	pricer := &stubPricer{Price: 0.5}
+	h := NewHandlerWithConfig(b, WithPricer(pricer))
+	info := &callbacks.RunInfo{Component: components.ComponentOfChatModel, Type: "gpt-5"}
+
+	chunks := []callbacks.CallbackOutput{
+		&model.CallbackOutput{Message: &schema.Message{Content: "he"}},
+		&model.CallbackOutput{Message: &schema.Message{
+			ResponseMeta: &schema.ResponseMeta{
+				FinishReason: "stop",
+				Usage: &schema.TokenUsage{
+					PromptTokens:     20,
+					CompletionTokens: 7,
+					TotalTokens:      27,
+					PromptTokenDetails: schema.PromptTokenDetails{
+						CachedTokens:     5,
+						CacheWriteTokens: 9,
+					},
+				},
+			},
+		}},
+	}
+	h.OnEndWithStreamOutput(ctx, info, schema.StreamReaderFromArray(chunks))
+
+	var stepEnd *Event
+	for _, e := range collect(t, ch, 6) {
+		e := e
+		if e.Type == TypeStepEnded {
+			stepEnd = &e
+		}
+	}
+	if stepEnd == nil {
+		t.Fatal("no step.ended emitted")
+	}
+	se := stepEnd.Data.(StepEnded)
+	if se.Tokens.Input != 20 || se.Tokens.Output != 7 {
+		t.Fatalf("step.ended tokens = %+v, want input=20 output=7", se.Tokens)
+	}
+	if se.Tokens.Cache.Read != 5 || se.Tokens.Cache.Write != 9 {
+		t.Fatalf("step.ended cache tokens = %+v, want read=5 write=9", se.Tokens.Cache)
+	}
+	if se.Estimated {
+		t.Fatal("real usage must not be flagged Estimated")
+	}
+	if pricer.lastTok.Cache.Write != 9 {
+		t.Fatalf("pricer cache write = %d, want 9", pricer.lastTok.Cache.Write)
 	}
 }
 

@@ -1,7 +1,7 @@
 # eino framework & adk — Conception technique
 
 > **Portée :** le framework [eino](https://github.com/cloudwego/eino) (version
-> `v0.9.12` épinglée dans ce dépôt) et son sous-package `adk` (Agent Development
+> `v0.9.24` épinglée dans ce dépôt) et son sous-package `adk` (Agent Development
 > Kit). Ce document explique le fonctionnement du framework : les abstractions de
 > composants, le flux des messages, comment identifier la réflexion / les appels
 > d'outils / la réponse finale, la boucle agent, le système de callbacks, et les
@@ -242,7 +242,7 @@ type ResponseMeta struct {
 }
 type TokenUsage struct {
     PromptTokens            int
-    PromptTokenDetails      PromptTokenDetails      // {CachedTokens}
+    PromptTokenDetails      PromptTokenDetails      // {CachedTokens, CacheWriteTokens}
     CompletionTokens        int
     TotalTokens             int
     CompletionTokensDetails CompletionTokensDetails // {ReasoningTokens}
@@ -298,6 +298,7 @@ classDiagram
         +int TotalTokens
         +int ReasoningTokens
         +int CachedTokens
+        +int CacheWriteTokens
     }
     Message "1" --> "*" ToolCall
     ToolCall "1" --> "1" FunctionCall
@@ -326,7 +327,11 @@ type MessageOutputReasoning struct {
 }
 ```
 
-Les parts média portent `MessagePartCommon{URL *string, Base64Data *string, MIMEType string}`.
+Les parts média portent `MessagePartCommon{URL *string, Base64Data *string, FileID *string, MIMEType string}`.
+`FileID` est une référence opaque côté fournisseur (ID de fichier ou URI
+fournisseur) utilisée seulement quand ni `URL` ni `Base64Data` n'est renseigné ;
+la validation, l'upload et le cycle de vie du fichier appartiennent au
+fournisseur.
 
 ### 4.2 Constructeurs
 
@@ -404,9 +409,10 @@ l'init :
 
 - `ConcatMessages([]*Message) (*Message, error)` — Content/ReasoningContent
   concaténés ; **chunks d'appels d'outils fusionnés par `ToolCall.Index`**
-  (arguments concaténés ; ID/type/name doivent correspondre) ; dernier
-  `FinishReason` non vide gagne ; `Usage` fusionné champ par champ au max ;
-  `Extra` fusionné ; parts multimodales fusionnées par type +
+  (arguments concaténés ; ID/type/name doivent correspondre) ; `ToolCall.Extra`
+  fusionné clé par clé ; dernier `FinishReason` non vide gagne ; `Usage`
+  (y compris `CachedTokens` et `CacheWriteTokens`) fusionné champ par champ au
+  max ; `Extra` fusionné ; parts multimodales fusionnées par type +
   `StreamingMeta.Index`.
 - `ConcatMessageStream(sr)`, `ConcatMessageArray`, `ConcatToolResults`,
   `ConcatAgenticMessages`, `ConcatAgenticMessagesArray`.
@@ -657,7 +663,9 @@ flowchart TB
   `ReturnDirectly` (`transfer_to_agent`, `exit`) → son résultat devient la sortie
   finale ; itérations max dépassées → événement d'erreur ; interruption →
   `Action.Interrupted` ; annulation → `Err = *CancelError` ; `Action.Exit` → le
-  flow agent s'arrête.
+  flow agent s'arrête. Depuis la v0.9.24, un outil peut aussi demander le même
+  arrêt dynamiquement à l'exécution avec `adk.SetToolReturnDirectly(ctx)` ; voir
+  §12.3 pour sa sémantique exacte.
 - **État** (`adk/react.go`) : messages, infos d'outils, `RemainingIterations`,
   `ToolGenActions`, `ReturnDirectlyEvent`, tentative de retry, IDs de messages d'outils.
 - **Retry** (`adk/retry_chatmodel.go`) : `TypedModelRetryConfig{MaxRetries,
@@ -766,7 +774,7 @@ Points sûrs : `AfterChatModel`, `AfterToolCalls`, `AnySafePoint`.
 ### 8.9 Composition : flows, transfert, AgentTool, DeepAgent
 
 Toute composition par transfert/workflow est marquée **NOT RECOMMENDED** dans la
-v0.9.12 au profit de `ChatModelAgent` + `AgentTool` ou `DeepAgent` :
+v0.9.24 au profit de `ChatModelAgent` + `AgentTool` ou `DeepAgent` :
 
 - **Agents workflow** (`adk/workflow.go`) : `NewSequentialAgent`,
   `NewParallelAgent`, `NewLoopAgent` (la boucle supporte `BreakLoopAction`).
@@ -888,7 +896,7 @@ sequenceDiagram
 
 ---
 
-## 10. Référence rapide — de bout en bout (v0.9.12)
+## 10. Référence rapide — de bout en bout (v0.9.24)
 
 ```go
 // 1. outil
@@ -935,7 +943,7 @@ for {
 
 ---
 
-## 11. Notes de version (spécificités v0.9.12)
+## 11. Notes de version (spécificités v0.9.24)
 
 Ces détails diffèrent des anciennes versions d'eino et comptent quand on lit du
 code :
@@ -956,6 +964,40 @@ code :
   instanciations `*schema.Message`.
 - Les agents par transfert/workflow sont marqués NOT RECOMMENDED ; préférer
   `ChatModelAgent` + `adk.NewAgentTool` ou `DeepAgent`.
+- L'usage porte les écritures de cache : `schema.PromptTokenDetails` et
+  `model.PromptTokenDetails` exposent `CacheWriteTokens` (`cache_write_tokens`)
+  à côté de `CachedTokens`.
+- Les entrées média peuvent référencer un fichier fournisseur :
+  `MessagePartCommon.FileID` et les entrées agentiques image/audio/vidéo/fichier
+  acceptent une référence de fichier fournisseur, et le framework la préserve à
+  travers les templates, les résultats d'outils, les wrappers compose/adk, la
+  réduction et le formatage. Le fournisseur possède la validation de la source et
+  le cycle de vie de l'upload ; `FileID` est ignoré quand `URL` ou `Base64Data`
+  est renseigné.
+- `adk.SetToolReturnDirectly(ctx) error` permet à un outil de demander la fin de
+  la boucle `ChatModelAgent` courante après les résultats d'outils, sans entrée
+  statique `ToolsConfig.ReturnDirectly`. Il doit être appelé de façon synchrone
+  dans le contexte d'exécution de l'outil (pour un outil streamant, avant de
+  retourner le stream) ; les appels d'outils frères se terminent quand même, les
+  erreurs/interruptions gardent leur comportement, une sélection statique
+  `ReturnDirectly` gagne, et sinon la première demande dynamique l'emporte. Ce
+  dépôt documente l'API mais ne l'appelle pas : elle supprime l'appel modèle
+  suivant, ce qui relève d'une décision UX outil par outil (guidage dry-run,
+  confirmations d'écriture) et jamais d'un moyen de contourner les middlewares
+  de sécurité, les approbations ou les interruptions.
+- `patchtoolcalls` ajoute `PatchedToolResult{Content, ToolResult}` /
+  `Config.PatchedToolResultGenerator` (compatible multimodal,
+  `PatchedContentGenerator` déprécié mais supporté) et `agentsmd.Config` ajoute
+  `PerAgentsMDMaxBytes`. Aucun n'est utilisé localement ; ils sont notés pour une
+  adoption ultérieure.
+- Correctifs de fiabilité hérités des v0.9.13–v0.9.24 (aucun changement de code
+  local requis) : annulation imbriquée et exactitude des checkpoints (v0.9.13,
+  v0.9.16, v0.9.17, v0.9.18 — payloads imbriqués dupliqués supprimés, les
+  checkpoints inline existants se chargent toujours), checkpoints reprenables
+  préservés pour les streams d'outils annulés (v0.9.20), ordre déterministe du
+  filesystem (v0.9.20), summarization renvoyant le contexte d'entrée en cas
+  d'erreur (v0.9.14), remontée correcte des offsets de `read_file` (v0.9.15) et
+  fusion des maps nil moins gourmande en allocations (v0.9.24).
 
 ---
 
@@ -983,7 +1025,16 @@ Quand un modèle streame, chaque chunk est un `*schema.Message` partiel.
 - **`ResponseMeta.FinishReason`** : la dernière valeur non vide gagne (le chunk
   final porte le vrai finish reason).
 - **`Usage`** : fusionné champ par champ avec `max` (le chunk final porte les
-  totaux).
+  totaux). Cela vaut pour prompt, completion, total, raisonnement,
+  `CachedTokens` et `CacheWriteTokens` : l'usage n'est jamais additionné entre
+  chunks, le fournisseur rapporte donc lui-même son compte d'écritures de cache
+  sur le chunk qui porte l'usage final.
+- **`ToolCall.Extra`** : fusionné entre les chunks d'un même appel d'outil sans
+  aliaser les maps d'entrée — les chaînes sont concaténées, les scalaires en
+  conflit gardent la valeur la plus récente, et des types incompatibles pour une
+  même clé produisent une erreur. Les valeurs de map nil sont ignorées quand une
+  valeur non nil existe et les clés toutes-nil sont conservées : la
+  concaténation est donc indépendante de l'ordre.
 - **`Extra`** : fusionné (les chunks suivants gagnent en cas de conflit de clé).
 - **Parts multimodales** (`concatAssistantMultiContent`) : les parts consécutives
   de même `Type` et de même `StreamingMeta.Index` sont fusionnées — texte
@@ -1052,6 +1103,17 @@ Les nœuds et arêtes :
 - **Chemin ReturnDirectly** : si l'outil appelé est dans `ReturnDirectly` (ex.
   `transfer_to_agent`, `exit`), `ToolNodeToEndConverter` transforme le résultat de
   l'outil en sortie finale et le graphe se termine.
+- **Retour direct dynamique** (`adk.SetToolReturnDirectly(ctx)`, v0.9.24) : un
+  outil marque le contexte de son appel au lieu de dépendre d'une entrée statique
+  `ReturnDirectly`. Il doit être appelé de façon synchrone dans le contexte
+  d'exécution de l'outil — pour un outil streamant, avant de retourner le
+  stream — car la demande est lue au retour de l'outil. Les appels d'outils
+  frères se terminent quand même, les erreurs d'outils et les interruptions
+  gardent leur comportement habituel, une sélection statique gagne, et sinon la
+  première demande dynamique l'emporte. Cela termine uniquement la boucle du
+  `ChatModelAgent` courant : cela ne quitte pas un agent parent, ne contourne ni
+  l'approbation ni les middlewares de sécurité ni les erreurs d'outils, et cela
+  supprime l'appel modèle suivant. Ce dépôt ne l'appelle depuis aucun outil.
 
 `genModelInput` (le `GenModelInput` par défaut) construit l'entrée du modèle
 comme `[system(instruction formatée avec les SessionValues)] + input.Messages`.

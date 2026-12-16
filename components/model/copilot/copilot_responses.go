@@ -119,7 +119,8 @@ type responsesUsage struct {
 }
 
 type responsesInputTokDetails struct {
-	CachedTokens int `json:"cached_tokens"`
+	CachedTokens     int `json:"cached_tokens"`
+	CacheWriteTokens int `json:"cache_write_tokens"`
 }
 
 type responsesOutputTokDetails struct {
@@ -185,10 +186,7 @@ func convertToResponsesUserContent(parts []schema.MessageInputPart) []map[string
 		case schema.ChatMessagePartTypeText:
 			result = append(result, map[string]string{"type": "input_text", "text": p.Text})
 		case schema.ChatMessagePartTypeImageURL:
-			result = append(result, map[string]string{
-				"type":      "input_image",
-				"image_url": imageInputURL(p.Image),
-			})
+			result = append(result, responsesInputImage(p.Image))
 		}
 	}
 	return result
@@ -211,6 +209,53 @@ func convertToResponsesUserContentDeprecated(parts []schema.ChatMessagePart) []m
 		}
 	}
 	return result
+}
+
+// responsesInputImage builds the wire representation of an input image part.
+// A provider file reference is emitted only when it is the sole source; URL and
+// Base64Data keep their precedence and FileID is ignored alongside them.
+func responsesInputImage(img *schema.MessageInputImage) map[string]string {
+	if isFileIDOnlyImage(img) {
+		return map[string]string{
+			"type":    "input_image",
+			"file_id": *img.FileID,
+		}
+	}
+	return map[string]string{
+		"type":      "input_image",
+		"image_url": imageInputURL(img),
+	}
+}
+
+// isFileIDOnlyImage reports whether img carries a provider file reference and
+// neither of the inline sources.
+func isFileIDOnlyImage(img *schema.MessageInputImage) bool {
+	return img != nil && img.URL == nil && img.Base64Data == nil && img.FileID != nil
+}
+
+// validateImageFileIDSupport rejects provider file references the target
+// endpoint cannot represent, before any request is built or sent.
+//
+// FileID support is Responses-only: Chat Completions has no `file_id` input and
+// would otherwise emit an empty `image_url`.
+func validateImageFileIDSupport(in []*schema.Message, allowFileID bool) error {
+	for _, msg := range in {
+		if msg == nil {
+			continue
+		}
+		for _, part := range msg.UserInputMultiContent {
+			if part.Type != schema.ChatMessagePartTypeImageURL || !isFileIDOnlyImage(part.Image) {
+				continue
+			}
+			if *part.Image.FileID == "" {
+				return errors.New("copilot: image FileID must not be empty")
+			}
+			if !allowFileID {
+				return errors.New("copilot: image FileID requires the /responses endpoint; use URL or Base64Data with /chat/completions")
+			}
+		}
+	}
+	return nil
 }
 
 func imageInputURL(img *schema.MessageInputImage) string {
@@ -316,6 +361,10 @@ func convertAssistantToResponses(msg *schema.Message) []responsesInputItem {
 // --- Responses non-streaming request/response ---
 
 func (m *CopilotModel) buildResponsesRequest(in []*schema.Message, opts ...model.Option) (responsesRequest, error) {
+	if err := validateImageFileIDSupport(in, true); err != nil {
+		return responsesRequest{}, err
+	}
+
 	// Resolve per-call options against config defaults, mirroring buildChatRequest.
 	options := model.GetCommonOptions(&model.Options{
 		MaxTokens:   m.cfg.MaxCompletionTokens,
@@ -633,6 +682,7 @@ func responsesUsageToTokenUsage(u *responsesUsage) *schema.TokenUsage {
 	}
 	if u.InputTokensDetails != nil {
 		t.PromptTokenDetails.CachedTokens = u.InputTokensDetails.CachedTokens
+		t.PromptTokenDetails.CacheWriteTokens = u.InputTokensDetails.CacheWriteTokens
 	}
 	return t
 }

@@ -398,9 +398,11 @@ func (h *Handler) stepEnded(ctx context.Context, gatewayModel string, finish str
 			Input:     usage.PromptTokens,
 			Output:    usage.CompletionTokens,
 			Reasoning: usage.CompletionTokensDetails.ReasoningTokens,
-			// Cache.Write is kept for Kilocode wire parity but stays 0: eino's
-			// TokenUsage exposes only a cache-read (CachedTokens) count.
-			Cache: CacheTokens{Read: usage.PromptTokenDetails.CachedTokens},
+			// Cache read/write counts come from provider-reported usage only.
+			Cache: CacheTokens{
+				Read:  usage.PromptTokenDetails.CachedTokens,
+				Write: usage.PromptTokenDetails.CacheWriteTokens,
+			},
 		}
 	} else if h.tokenCounter != nil {
 		inMsgs, _ := ctx.Value(ctxKeyInputMsgs).([]*schema.Message)
@@ -424,8 +426,11 @@ func convUsage(u *schema.TokenUsage) *model.TokenUsage {
 		return nil
 	}
 	return &model.TokenUsage{
-		PromptTokens:            u.PromptTokens,
-		PromptTokenDetails:      model.PromptTokenDetails{CachedTokens: u.PromptTokenDetails.CachedTokens},
+		PromptTokens: u.PromptTokens,
+		PromptTokenDetails: model.PromptTokenDetails{
+			CachedTokens:     u.PromptTokenDetails.CachedTokens,
+			CacheWriteTokens: u.PromptTokenDetails.CacheWriteTokens,
+		},
 		CompletionTokens:        u.CompletionTokens,
 		TotalTokens:             u.TotalTokens,
 		CompletionTokensDetails: model.CompletionTokensDetails{ReasoningTokens: u.CompletionTokensDetails.ReasoningTokens},
