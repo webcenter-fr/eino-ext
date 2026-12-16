@@ -94,7 +94,7 @@ func TestAcceptance_SupervisorSubAgents(t *testing.T) {
 						ID:   "call-1",
 						Type: "function",
 						Function: schema.FunctionCall{
-							Name:      "sub_agent_a",
+							Name:      "sub_a",
 							Arguments: "{}",
 						},
 					},
@@ -103,7 +103,7 @@ func TestAcceptance_SupervisorSubAgents(t *testing.T) {
 					Usage: &schema.TokenUsage{
 						PromptTokens:       1000,
 						CompletionTokens:   200,
-						PromptTokenDetails: schema.PromptTokenDetails{CachedTokens: 100},
+						PromptTokenDetails: schema.PromptTokenDetails{CachedTokens: 100, CacheWriteTokens: 30},
 					},
 				},
 			},
@@ -114,7 +114,7 @@ func TestAcceptance_SupervisorSubAgents(t *testing.T) {
 						ID:   "call-2",
 						Type: "function",
 						Function: schema.FunctionCall{
-							Name:      "sub_agent_b",
+							Name:      "sub_b",
 							Arguments: "{}",
 						},
 					},
@@ -123,7 +123,7 @@ func TestAcceptance_SupervisorSubAgents(t *testing.T) {
 					Usage: &schema.TokenUsage{
 						PromptTokens:       800,
 						CompletionTokens:   150,
-						PromptTokenDetails: schema.PromptTokenDetails{CachedTokens: 50},
+						PromptTokenDetails: schema.PromptTokenDetails{CachedTokens: 50, CacheWriteTokens: 20},
 					},
 				},
 			},
@@ -132,8 +132,9 @@ func TestAcceptance_SupervisorSubAgents(t *testing.T) {
 				Content: "Done",
 				ResponseMeta: &schema.ResponseMeta{
 					Usage: &schema.TokenUsage{
-						PromptTokens:     500,
-						CompletionTokens: 100,
+						PromptTokens:       500,
+						CompletionTokens:   100,
+						PromptTokenDetails: schema.PromptTokenDetails{CacheWriteTokens: 10},
 					},
 				},
 			},
@@ -205,9 +206,12 @@ func TestAcceptance_SupervisorSubAgents(t *testing.T) {
 	iter := runner.Run(runCtx, []*schema.Message{schema.UserMessage("do it")})
 
 	for {
-		_, more := iter.Next()
+		event, more := iter.Next()
 		if !more {
 			break
+		}
+		if event != nil && event.Err != nil {
+			t.Fatalf("agent run failed: %v", event.Err)
 		}
 	}
 
@@ -219,5 +223,13 @@ func TestAcceptance_SupervisorSubAgents(t *testing.T) {
 
 	if snap.Steps == 0 {
 		t.Fatal("expected at least one step in snapshot")
+	}
+	// Activity -> tracker cache aggregation: cache read and write counts come
+	// straight from the scripted supervisor usage above.
+	if got, want := snap.Totals.Tokens.Cache.Read, 150; got != want {
+		t.Errorf("snapshot cache read = %d, want %d", got, want)
+	}
+	if got, want := snap.Totals.Tokens.Cache.Write, 60; got != want {
+		t.Errorf("snapshot cache write = %d, want %d", got, want)
 	}
 }

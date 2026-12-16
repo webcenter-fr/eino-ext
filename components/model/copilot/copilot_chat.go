@@ -184,7 +184,8 @@ type copilotCompletionDetails struct {
 }
 
 type copilotPromptDetails struct {
-	CachedTokens int `json:"cached_tokens"`
+	CachedTokens     int `json:"cached_tokens"`
+	CacheWriteTokens int `json:"cache_write_tokens"`
 }
 
 type copilotAPIError struct {
@@ -516,6 +517,10 @@ func convertToolChoice(tc *schema.ToolChoice, allowedToolNames []string) any {
 // --- Chat request building ---
 
 func (m *CopilotModel) buildChatRequest(in []*schema.Message, stream bool, opts ...model.Option) (copilotChatRequest, error) {
+	if err := validateImageFileIDSupport(in, false); err != nil {
+		return copilotChatRequest{}, err
+	}
+
 	msgs := convertMessages(in)
 
 	options := model.GetCommonOptions(&model.Options{
@@ -685,6 +690,7 @@ func usageToTokenUsage(u *copilotUsage) *schema.TokenUsage {
 	}
 	if u.PromptTokensDetails != nil {
 		t.PromptTokenDetails.CachedTokens = u.PromptTokensDetails.CachedTokens
+		t.PromptTokenDetails.CacheWriteTokens = u.PromptTokensDetails.CacheWriteTokens
 	}
 	return t
 }

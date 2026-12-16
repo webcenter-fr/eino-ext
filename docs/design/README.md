@@ -8,7 +8,7 @@ They are written in a technical style, in **English and French**, and use
 
 | Document | English | Français | Covers |
 |---|---|---|---|
-| eino framework & adk | [`01-eino-framework-and-adk.en.md`](./01-eino-framework-and-adk.en.md) | [`01-eino-framework-and-adk.fr.md`](./01-eino-framework-and-adk.fr.md) | The eino framework (`v0.9.12`): component abstractions, `schema.Message`, identifying thinking / tool calls / final answer, streaming, `compose` orchestration, the `adk` subpackage (Agent, Runner, ChatModelAgent, middleware, callbacks), and the eino callback system. |
+| eino framework & adk | [`01-eino-framework-and-adk.en.md`](./01-eino-framework-and-adk.en.md) | [`01-eino-framework-and-adk.fr.md`](./01-eino-framework-and-adk.fr.md) | The eino framework (`v0.9.24`): component abstractions, `schema.Message`, identifying thinking / tool calls / final answer, streaming, `compose` orchestration, the `adk` subpackage (Agent, Runner, ChatModelAgent, middleware, callbacks), and the eino callback system. |
 | eino-ext shared libraries | [`02-eino-ext-shared-libraries.en.md`](./02-eino-ext-shared-libraries.en.md) | [`02-eino-ext-shared-libraries.fr.md`](./02-eino-ext-shared-libraries.fr.md) | The eino-ext building blocks: safety / approval / mutation machinery, conversation memory (history), context compaction, cost saving & observability, the long-term memory agent, the callbacks, and `libs/` helpers. |
 
 ## Related projects

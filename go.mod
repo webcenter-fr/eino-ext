@@ -12,7 +12,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/credentials v1.19.34
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.106.5
 	github.com/aws/smithy-go v1.27.6
-	github.com/cloudwego/eino v0.9.12
+	github.com/cloudwego/eino v0.9.24
 	github.com/cloudwego/eino-ext/components/document/loader/url v0.0.0-20260702024331-c05d17c7dace
 	github.com/cloudwego/eino-ext/components/model/ollama v0.1.9
 	github.com/cloudwego/eino-ext/components/model/openai v0.1.13

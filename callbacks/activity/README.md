@@ -60,6 +60,12 @@ for e := range events {
 (`{input, output, reasoning, cache{read, write}}`) — the same shape Kilocode's UI
 renders for token/cost counters.
 
+`cache.read` and `cache.write` are populated only from provider-reported usage
+(`schema.TokenUsage.PromptTokenDetails`): both stay zero when the gateway omits
+prompt-cache details, and the heuristic token fallback never estimates them.
+`cache.write` is priced by the configured `Pricer` and aggregated by
+`libs/costtrack` exactly like `cache.read`.
+
 ### Agent attribution
 
 In a multi-agent run (supervisor + sub-agents) every event can be attributed to

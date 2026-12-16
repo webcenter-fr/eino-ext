@@ -226,7 +226,7 @@ func TestStreamEvents(t *testing.T) {
 			name: "streaming token usage in final chunk",
 			sseLines: []string{
 				`data: {"choices":[{"delta":{"content":"response"}}]}`,
-				`data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`,
+				`data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15,"prompt_tokens_details":{"cached_tokens":4,"cache_write_tokens":6}}}`,
 				`data: [DONE]`,
 			},
 			want: []*schema.Message{
@@ -238,6 +238,10 @@ func TestStreamEvents(t *testing.T) {
 							PromptTokens:     10,
 							CompletionTokens: 5,
 							TotalTokens:      15,
+							PromptTokenDetails: schema.PromptTokenDetails{
+								CachedTokens:     4,
+								CacheWriteTokens: 6,
+							},
 						},
 					},
 				},
@@ -493,6 +497,12 @@ func compareMsg(t *testing.T, idx int, got, want *schema.Message) {
 			}
 			if gotUsage.TotalTokens != wantUsage.TotalTokens {
 				t.Errorf("message[%d].ResponseMeta.Usage.TotalTokens = %d, want %d", idx, gotUsage.TotalTokens, wantUsage.TotalTokens)
+			}
+			if gotUsage.PromptTokenDetails.CachedTokens != wantUsage.PromptTokenDetails.CachedTokens {
+				t.Errorf("message[%d].ResponseMeta.Usage.PromptTokenDetails.CachedTokens = %d, want %d", idx, gotUsage.PromptTokenDetails.CachedTokens, wantUsage.PromptTokenDetails.CachedTokens)
+			}
+			if gotUsage.PromptTokenDetails.CacheWriteTokens != wantUsage.PromptTokenDetails.CacheWriteTokens {
+				t.Errorf("message[%d].ResponseMeta.Usage.PromptTokenDetails.CacheWriteTokens = %d, want %d", idx, gotUsage.PromptTokenDetails.CacheWriteTokens, wantUsage.PromptTokenDetails.CacheWriteTokens)
 			}
 		}
 	}

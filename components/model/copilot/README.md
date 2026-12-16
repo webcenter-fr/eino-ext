@@ -416,6 +416,57 @@ msg := &schema.Message{
 The `X-Copilot-Vision-Request: true` header is sent automatically when any
 message carries an image part.
 
+### Provider file references (`FileID`)
+
+On the `/responses` endpoint an image may reference a file the provider already
+hosts, instead of inlining a URL or Base64 payload:
+
+```go
+fileID := "file-abc123"
+msg := &schema.Message{
+    Role: schema.User,
+    UserInputMultiContent: []schema.MessageInputPart{
+        {Type: schema.ChatMessagePartTypeText, Text: "Describe this image."},
+        {
+            Type: schema.ChatMessagePartTypeImageURL,
+            Image: &schema.MessageInputImage{
+                MessagePartCommon: schema.MessagePartCommon{FileID: &fileID},
+            },
+        },
+    },
+}
+```
+
+Source selection is `URL` > `Base64Data` > `FileID`: `FileID` is used only when
+neither of the other two is set, and it is ignored otherwise. The reference is
+sent as `input_image.file_id` and never fetched, downloaded or resolved locally.
+
+- **Provider-owned lifecycle**: uploading, scoping and deleting the provider
+  file is the caller's responsibility. The value is treated as an opaque,
+  non-empty identifier (it is neither trimmed nor parsed).
+- **`/responses` only**: `/chat/completions` has no `file_id` image input, so a
+  `FileID`-only image fails fast with
+  `copilot: image FileID requires the /responses endpoint; use URL or Base64Data with /chat/completions`
+  before any HTTP request is made. An empty `FileID` fails with
+  `copilot: image FileID must not be empty`.
+
+## Token usage and prompt caching
+
+Usage is read from both endpoints' wire formats (`usage.prompt_tokens_details`
+for `/chat/completions`, `usage.input_tokens_details` for `/responses`) into
+`schema.TokenUsage.PromptTokenDetails`:
+
+| Copilot JSON | `PromptTokenDetails` |
+|---|---|
+| `cached_tokens` | `CachedTokens` |
+| `cache_write_tokens` | `CacheWriteTokens` |
+
+Both fields are passed through unchanged; a response without them decodes as
+zero. The activity callback turns them into `cache.read` / `cache.write` and the
+pricer charges cache writes, so cache-creation cost is tracked like cache reads.
+Streaming relies on the framework's per-field maximum rule when concatenating
+usage across chunks — the provider does not re-aggregate chunk usage itself.
+
 ## Reasoning round-trip
 
 The provider supports multi-turn reasoning via `reasoning_text` (the model's
