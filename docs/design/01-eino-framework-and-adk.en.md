@@ -1,7 +1,7 @@
 # eino framework & adk — Technical design
 
 > **Scope:** the [eino](https://github.com/cloudwego/eino) framework (pinned at
-> `v0.9.12` in this repository) and its `adk` subpackage (Agent Development Kit).
+> `v0.9.24` in this repository) and its `adk` subpackage (Agent Development Kit).
 > This document explains how the framework works: the component abstractions, how
 > messages flow, how to identify thinking / tool calls / the final answer, the
 > agent loop, the callback system, and the adk APIs.
@@ -239,7 +239,7 @@ type ResponseMeta struct {
 }
 type TokenUsage struct {
     PromptTokens            int
-    PromptTokenDetails      PromptTokenDetails      // {CachedTokens}
+    PromptTokenDetails      PromptTokenDetails      // {CachedTokens, CacheWriteTokens}
     CompletionTokens        int
     TotalTokens             int
     CompletionTokensDetails CompletionTokensDetails // {ReasoningTokens}
@@ -295,6 +295,7 @@ classDiagram
         +int TotalTokens
         +int ReasoningTokens
         +int CachedTokens
+        +int CacheWriteTokens
     }
     Message "1" --> "*" ToolCall
     ToolCall "1" --> "1" FunctionCall
@@ -323,7 +324,10 @@ type MessageOutputReasoning struct {
 }
 ```
 
-Media parts carry `MessagePartCommon{URL *string, Base64Data *string, MIMEType string}`.
+Media parts carry `MessagePartCommon{URL *string, Base64Data *string, FileID *string, MIMEType string}`.
+`FileID` is an opaque provider-side reference (a file ID or provider URI) used
+only when neither `URL` nor `Base64Data` is set; the providers own its
+validation, upload and lifecycle.
 
 ### 4.2 Constructors
 
@@ -399,9 +403,10 @@ func MergeNamedStreamReaders[T any](srs map[string]*StreamReader[T]) *StreamRead
 
 - `ConcatMessages([]*Message) (*Message, error)` — Content/ReasoningContent
   concatenated; **tool-call chunks merged by `ToolCall.Index`** (arguments
-  concatenated; ID/type/name must match); last non-empty `FinishReason` wins;
-  `Usage` merged per-field max; `Extra` merged; multimodal parts merged by type +
-  `StreamingMeta.Index`.
+  concatenated; ID/type/name must match); `ToolCall.Extra` merged key by key;
+  last non-empty `FinishReason` wins; `Usage` (including `CachedTokens` and
+  `CacheWriteTokens`) merged per-field max; `Extra` merged; multimodal parts
+  merged by type + `StreamingMeta.Index`.
 - `ConcatMessageStream(sr)`, `ConcatMessageArray`, `ConcatToolResults`,
   `ConcatAgenticMessages`, `ConcatAgenticMessagesArray`.
 
@@ -646,7 +651,9 @@ flowchart TB
 - **Stop conditions:** no tool calls → END; a `ReturnDirectly` tool
   (`transfer_to_agent`, `exit`) → its result becomes the final output; max
   iterations exceeded → error event; interrupt → `Action.Interrupted`; cancel →
-  `Err = *CancelError`; `Action.Exit` → the flow agent stops.
+  `Err = *CancelError`; `Action.Exit` → the flow agent stops. Since v0.9.24 a
+  tool can also request the same termination dynamically at run time with
+  `adk.SetToolReturnDirectly(ctx)`; see §12.3 for its exact semantics.
 - **State** (`adk/react.go`): messages, tool infos, `RemainingIterations`,
   `ToolGenActions`, `ReturnDirectlyEvent`, retry attempt, tool message IDs.
 - **Retry** (`adk/retry_chatmodel.go`): `TypedModelRetryConfig{MaxRetries,
@@ -750,7 +757,7 @@ Safe points: `AfterChatModel`, `AfterToolCalls`, `AnySafePoint`.
 
 ### 8.9 Composition: flows, transfer, AgentTool, DeepAgent
 
-All transfer/workflow composition is marked **NOT RECOMMENDED** in v0.9.12 in
+All transfer/workflow composition is marked **NOT RECOMMENDED** in v0.9.24 in
 favor of `ChatModelAgent` + `AgentTool` or `DeepAgent`:
 
 - **Workflow agents** (`adk/workflow.go`): `NewSequentialAgent`,
@@ -872,7 +879,7 @@ sequenceDiagram
 
 ---
 
-## 10. Quick reference — end-to-end (v0.9.12)
+## 10. Quick reference — end-to-end (v0.9.24)
 
 ```go
 // 1. tool
@@ -919,7 +926,7 @@ for {
 
 ---
 
-## 11. Version notes (v0.9.12 specifics)
+## 11. Version notes (v0.9.24 specifics)
 
 These details differ from older eino versions and matter when reading code:
 
@@ -938,6 +945,37 @@ These details differ from older eino versions and matter when reading code:
   `*schema.Message` instantiations.
 - Transfer/workflow agents are marked NOT RECOMMENDED; prefer `ChatModelAgent` +
   `adk.NewAgentTool` or `DeepAgent`.
+- Usage carries cache writes: `schema.PromptTokenDetails` and
+  `model.PromptTokenDetails` expose `CacheWriteTokens` (`cache_write_tokens`)
+  next to `CachedTokens`.
+- Media input is provider-referenceable: `MessagePartCommon.FileID` and the
+  agentic image/audio/video/file inputs accept a provider file reference, and
+  the framework preserves it through templates, tool results, compose/adk
+  wrappers, reduction and formatting. Providers own source validation and the
+  upload lifecycle; `FileID` is ignored when `URL` or `Base64Data` is set.
+- `adk.SetToolReturnDirectly(ctx) error` lets a tool ask the current
+  `ChatModelAgent` loop to end after the tool results, without a static
+  `ToolsConfig.ReturnDirectly` entry. It must be called synchronously in the
+  tool execution context (for streaming tools, before the stream is returned);
+  sibling tool calls still finish, errors/interrupts keep their behavior, a
+  static `ReturnDirectly` selection wins, and otherwise the first dynamic
+  request wins. This repository documents the API but does **not** call it: it
+  suppresses the next model call, which is a tool-by-tool UX decision (dry-run
+  guidance, write confirmations) and never a way to bypass safety middleware,
+  approvals or interrupts.
+- `patchtoolcalls` adds `PatchedToolResult{Content, ToolResult}` /
+  `Config.PatchedToolResultGenerator` (multimodal-aware, `PatchedContentGenerator`
+  deprecated but supported) and `agentsmd.Config` adds
+  `PerAgentsMDMaxBytes`. Neither is used locally; they are recorded for future
+  adoption only.
+- Reliability fixes inherited from v0.9.13–v0.9.24 (no local code change
+  required): nested cancellation and checkpoint correctness (v0.9.13,
+  v0.9.16, v0.9.17, v0.9.18 — duplicate nested payloads removed while legacy
+  inline checkpoints still load), preserved resumable checkpoints for canceled
+  tool streams (v0.9.20), deterministic filesystem ordering (v0.9.20),
+  summarization returning the input context on error (v0.9.14), filesystem
+  `read_file` offset reporting (v0.9.15) and lower-allocation nil-map merging
+  (v0.9.24).
 
 ---
 
@@ -962,6 +1000,14 @@ When a model streams, each chunk is a partial `*schema.Message`.
 - **`ResponseMeta.FinishReason`**: the last non-empty value wins (the final chunk
   carries the real finish reason).
 - **`Usage`**: merged per-field with `max` (the final chunk carries the totals).
+  This applies to prompt, completion, total, reasoning, `CachedTokens` and
+  `CacheWriteTokens` alike: usage is never summed across chunks, so a provider
+  reports its own cache-write count on the chunk that carries the final usage.
+- **`ToolCall.Extra`**: merged across the chunks of the same tool call without
+  aliasing the input maps — string values concatenate, conflicting scalars keep
+  the later value, and incompatible types for the same key return an error.
+  nil map values are ignored when a non-nil value exists, and all-nil keys are
+  preserved, so concatenation is order-independent.
 - **`Extra`**: merged (later chunks win on key conflicts).
 - **Multimodal parts** (`concatAssistantMultiContent`): consecutive parts of the
   same `Type` and the same `StreamingMeta.Index` are merged — text concatenated,
@@ -1026,6 +1072,16 @@ which is why Pregel/`AnyPredecessor` mode is required).
 - **ReturnDirectly path**: if the called tool is in `ReturnDirectly` (e.g.
   `transfer_to_agent`, `exit`), `ToolNodeToEndConverter` turns the tool result
   into the final output and the graph ends.
+- **Dynamic direct return** (`adk.SetToolReturnDirectly(ctx)`, v0.9.24): a tool
+  marks its call context instead of relying on a static `ReturnDirectly` entry.
+  It must run synchronously inside the tool execution context — for streaming
+  tools, before the stream is returned — because the request is read when the
+  tool returns. Sibling tool calls still finish, tool errors and interrupts keep
+  their usual behavior, a statically selected tool wins, and otherwise the first
+  dynamic request wins. It ends the current `ChatModelAgent` loop only: it
+  neither exits a parent agent nor bypasses approval/safety middleware or tool
+  errors, and it suppresses the next model call. This repository does not call
+  it from any tool.
 
 `genModelInput` (the default `GenModelInput`) builds the model input as
 `[system(instruction formatted with SessionValues)] + input.Messages`. The state

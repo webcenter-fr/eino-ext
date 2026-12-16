@@ -1074,3 +1074,122 @@ func TestNewCopilotChatModel_DirectBearer_UserValidationNetworkBestEffort(t *tes
 		t.Error("cancelRefresh should be nil in direct-bearer mode")
 	}
 }
+
+func TestUsageToTokenUsageCacheDetails(t *testing.T) {
+	tests := []struct {
+		name      string
+		usage     *copilotUsage
+		wantRead  int
+		wantWrite int
+	}{
+		{
+			name:  "nil prompt details stay zero",
+			usage: &copilotUsage{PromptTokens: 10},
+		},
+		{
+			name:     "cache read only",
+			usage:    &copilotUsage{PromptTokens: 10, PromptTokensDetails: &copilotPromptDetails{CachedTokens: 4}},
+			wantRead: 4,
+		},
+		{
+			name:      "cache read and write",
+			usage:     &copilotUsage{PromptTokens: 10, PromptTokensDetails: &copilotPromptDetails{CachedTokens: 4, CacheWriteTokens: 6}},
+			wantRead:  4,
+			wantWrite: 6,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := usageToTokenUsage(tt.usage)
+			if got.PromptTokens != 10 {
+				t.Errorf("PromptTokens = %d, want 10", got.PromptTokens)
+			}
+			if got.PromptTokenDetails.CachedTokens != tt.wantRead {
+				t.Errorf("CachedTokens = %d, want %d", got.PromptTokenDetails.CachedTokens, tt.wantRead)
+			}
+			if got.PromptTokenDetails.CacheWriteTokens != tt.wantWrite {
+				t.Errorf("CacheWriteTokens = %d, want %d", got.PromptTokenDetails.CacheWriteTokens, tt.wantWrite)
+			}
+		})
+	}
+}
+
+// TestBuildChatRequestRejectsFileIDOnlyImage proves that /chat/completions
+// refuses provider file references instead of sending an empty image_url.
+// Building the request itself proves no HTTP call is made.
+func TestBuildChatRequestRejectsFileIDOnlyImage(t *testing.T) {
+	fileID := "file-abc123"
+	emptyFileID := ""
+	imgURL := "https://example.com/img.png"
+	b64 := "aGVsbG8="
+
+	tests := []struct {
+		name    string
+		in      []*schema.Message
+		wantErr string
+	}{
+		{
+			name:    "file id only is rejected",
+			in:      imageOnlyMessage(&schema.MessageInputImage{MessagePartCommon: schema.MessagePartCommon{FileID: &fileID}}),
+			wantErr: "/responses endpoint",
+		},
+		{
+			name:    "empty file id only is rejected",
+			in:      imageOnlyMessage(&schema.MessageInputImage{MessagePartCommon: schema.MessagePartCommon{FileID: &emptyFileID}}),
+			wantErr: "must not be empty",
+		},
+		{
+			name: "url wins over file id",
+			in:   imageOnlyMessage(&schema.MessageInputImage{MessagePartCommon: schema.MessagePartCommon{URL: &imgURL, FileID: &fileID}}),
+		},
+		{
+			name: "base64 wins over file id",
+			in:   imageOnlyMessage(&schema.MessageInputImage{MessagePartCommon: schema.MessagePartCommon{Base64Data: &b64, FileID: &emptyFileID}}),
+		},
+	}
+
+	m, err := newTestModel("http://127.0.0.1:0", "test-token")
+	if err != nil {
+		t.Fatalf("newTestModel: %v", err)
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req, buildErr := m.buildChatRequest(tt.in, false)
+			if tt.wantErr != "" {
+				if buildErr == nil {
+					t.Fatalf("expected error containing %q, got nil", tt.wantErr)
+				}
+				if !strings.Contains(buildErr.Error(), tt.wantErr) {
+					t.Fatalf("error = %q, want it to contain %q", buildErr.Error(), tt.wantErr)
+				}
+				return
+			}
+			if buildErr != nil {
+				t.Fatalf("unexpected error: %v", buildErr)
+			}
+			raw, marshalErr := json.Marshal(req.Messages[0].Content)
+			if marshalErr != nil {
+				t.Fatalf("marshal content: %v", marshalErr)
+			}
+			if !strings.Contains(string(raw), `"image_url"`) {
+				t.Errorf("expected image_url in chat content, got %s", raw)
+			}
+			if strings.Contains(string(raw), "file_id") {
+				t.Errorf("file_id must not be sent to /chat/completions, got %s", raw)
+			}
+		})
+	}
+}
+
+// imageOnlyMessage builds a user message whose only part is the given image
+// part, for endpoint validation tests.
+func imageOnlyMessage(img *schema.MessageInputImage) []*schema.Message {
+	return []*schema.Message{{
+		Role: schema.User,
+		UserInputMultiContent: []schema.MessageInputPart{
+			{Type: schema.ChatMessagePartTypeImageURL, Image: img},
+		},
+	}}
+}

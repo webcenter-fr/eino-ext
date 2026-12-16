@@ -634,6 +634,12 @@ UI en SSE ou autre). Trois couches :
    un `ReasoningID`), deltas d'entrée d'outil (avec un `CallID`), fin d'étape
    avec finish reason + usage + coût. Quand la gateway ne reporte pas d'usage,
    le fallback `TokenCounter` estime les tokens (marqués `Estimated: true`).
+   La comptabilité du cache circule de bout en bout :
+   `usage.PromptTokenDetails.CacheWriteTokens` (fournisseur) → `convUsage` →
+   `Tokens.Cache.Write` → `Pricer.Cost` (tarif d'écriture de cache) → totaux et
+   métriques `libs/costtrack`. Les deux compteurs de cache proviennent uniquement
+   du fournisseur : si les détails d'usage sont absents ils restent à `0`, et le
+   fallback `TokenCounter` n'invente jamais de valeurs de cache.
    L'attribution session/agent vient du contexte : `activity.WithSession(ctx, id)`,
    `activity.WithAgent(ctx, name)`, `activity.WithAgentMeta(ctx, AgentMeta{Name, Model, Description})`
    (voir `middleware/agentattr`).

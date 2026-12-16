@@ -253,7 +253,10 @@ func TestProxy_ServeClosesHijackedTunnels(t *testing.T) {
 
 	cancel()
 	select {
-	case <-done:
+	case err := <-done:
+		// Serve reports nil after the graceful context-cancellation shutdown;
+		// any other error would mean the shutdown path is broken.
+		assert.NoError(t, err)
 	case <-time.After(5 * time.Second):
 		t.Fatal("Serve did not return after context cancellation")
 	}
