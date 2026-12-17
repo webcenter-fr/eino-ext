@@ -190,6 +190,245 @@ Build one small image per release: a pinned `debian:trixie-slim` base with GNU
 immutable digest. The image, chart, sidecar, NetworkPolicy, and RBAC live in
 [`webcenter-fr/go-mcp-platform`](https://github.com/webcenter-fr/go-mcp-platform).
 
+## Helm integration snippet
+
+This is a documented starting point to copy into **your own chart**. `eino-ext`
+ships no Helm chart, no library chart and no `include "einoext.shell.container"`
+helper — do not expect a template to exist here. The reusable sidecar image and
+any Helm library chart or package belong to
+[`webcenter-fr/go-mcp-platform`](https://github.com/webcenter-fr/go-mcp-platform).
+
+The preflight validates the whole **Pod**, not only the shell container: the
+target must be a hardened Pod whose two named containers share one writable
+volume at the same absolute path. Copy the snippet below as a unit; every field
+it sets is required by [Required Pod contract](#required-pod-contract) and
+[RBAC and identity](#rbac-and-identity).
+
+### Go usage
+
+```go
+// The Kubernetes sidecar backend is the default. With a standard hardened Pod
+// the target comes from POD_NAMESPACE, POD_NAME/HOSTNAME, SHELL_CONTAINER_NAME
+// and AGENT_CONTAINER_NAME; Workdir defaults to /workspace on Kubernetes.
+shellTool, err := shell.NewShellTool(ctx, &shell.Config{})
+if err != nil {
+    return err
+}
+defer shellTool.Close()
+```
+
+`shell.Check(ctx, cfg)` validates the same contract before first use: Pod
+readiness, the security/mount/`fsGroup` rules, a `test -w <workspace>`
+writability probe and an `echo ok` exec. An invalid Pod fails closed with
+`ErrSidecarSecurity` or `ErrSidecarNotReady`; there is no fallback to Dagger.
+
+`POD_NAMESPACE` and `POD_NAME` are not set by Kubernetes, so the snippet below
+injects them into the **agent** container from the Pod metadata; `HOSTNAME`
+alone would also work for the pod name, but an explicit `POD_NAME` is clearer.
+
+### StatefulSet
+
+Use a StatefulSet, not a Deployment: the RBAC below pins `resourceNames` to the
+stable pod name `<statefulset>-0` — `agent-0` here. A Deployment produces random
+pod names and would tempt you to widen the Role to every pod; never do that.
+
+```yaml
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: agent
+  namespace: <namespace>
+spec:
+  serviceName: agent
+  replicas: 1
+  selector:
+    matchLabels:
+      app: agent
+  template:
+    metadata:
+      labels:
+        app: agent
+    spec:
+      serviceAccountName: agent-sa
+      # The token is never automounted. The agent gets it through the explicit
+      # projected volume below; the shell sidecar never gets it at all.
+      automountServiceAccountToken: false
+      # These four must stay false or absent. A shared or host PID namespace
+      # exposes /proc/<pid>/root and /proc/<pid>/environ, i.e. the agent
+      # environment, credentials and token; host namespaces bypass the sidecar
+      # contract and the Pod egress controls.
+      shareProcessNamespace: false
+      hostPID: false
+      hostIPC: false
+      hostNetwork: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        # Non-zero and shared by both containers, otherwise a hardened non-root
+        # sidecar cannot write the volume.
+        fsGroup: 65532
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: agent
+          image: <registry>/<agent-image>@sha256:<digest>
+          env:
+            # The shell tool derives its target from these two variables.
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          volumeMounts:
+            # Same volume, same absolute path and same (empty) subPath as the
+            # shell container, read-write, no mountPropagation.
+            - name: workspace
+              mountPath: /workspace
+            # The only container that receives the projected token. It stays
+            # outside the workspace, so the shell can never read it.
+            - name: agent-token
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
+        - name: shell
+          image: <registry>/eino-shell@sha256:<digest>
+          imagePullPolicy: IfNotPresent
+          env:
+            # Read-only root filesystem: give the tools a writable HOME.
+            - name: HOME
+              value: /tmp
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            privileged: false
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+              ephemeral-storage: 256Mi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+              ephemeral-storage: 2Gi
+          volumeMounts:
+            # Only the shared workspace and a private scratch directory. Never
+            # mount Secret, ConfigMap, projected, CSI, DownwardAPI or hostPath
+            # here, and never give this container a token.
+            - name: workspace
+              mountPath: /workspace
+            - name: shell-tmp
+              mountPath: /tmp
+      volumes:
+        - name: workspace
+          # Same-Pod sharing works with emptyDir, ReadWriteOncePod and
+          # ReadWriteOnce; ReadWriteMany is unnecessary for this topology and
+          # hostPath is forbidden.
+          emptyDir:
+            sizeLimit: 1Gi
+          # PVC alternative (never hostPath):
+          # persistentVolumeClaim:
+          #   claimName: agent-workspace   # ReadWriteOncePod preferred, ReadWriteOnce accepted
+        - name: shell-tmp
+          emptyDir:
+            sizeLimit: 256Mi
+        # Mounted only in the agent container, outside the workspace.
+        - name: agent-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3600
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef:
+                        fieldPath: metadata.namespace
+```
+
+### RBAC
+
+```yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: agent-sa
+  namespace: <namespace>
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: agent-shell
+  namespace: <namespace>
+rules:
+  # The preflight and the exec target exactly one Pod. Never widen these to all
+  # pods, and never add secrets/configmaps read access for the agent.
+  - apiGroups: [""]
+    resources: ["pods"]
+    resourceNames: ["agent-0"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    resourceNames: ["agent-0"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: agent-shell
+  namespace: <namespace>
+subjects:
+  - kind: ServiceAccount
+    name: agent-sa
+    namespace: <namespace>
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: agent-shell
+```
+
+The shell sidecar itself receives no token and no RBAC: it only shares the Pod
+network namespace and the workspace volume.
+
+### Image requirements
+
+- A custom image pinned by digest, built from `debian:trixie-slim` (see
+  [Image](#image) for the full toolset rationale and the rejected alternatives).
+- Required binaries: `/usr/bin/env` (GNU coreutils — the working-directory
+  wrapper depends on `env --chdir`), `/usr/bin/test`, `bash`, `jq`, `rg`, `git`,
+  `curl`, `python3`.
+- A numeric non-root UID/GID matching the Pod `securityContext` and `fsGroup`
+  (65532 in the snippet), a fixed writable `HOME` (`/tmp` here), and a root
+  filesystem that works read-only.
+- No `kubectl`, `helm`, `aws`, `gcloud`, `az` or bundled `kubeconfig`: the
+  sidecar holds no Kubernetes identity, and shipping a cluster client would only
+  turn any future credential leak into immediate cluster access.
+- Image build, SBOM, scanning, signing, publishing and air-gapped mirroring are
+  owned by `webcenter-fr/go-mcp-platform`.
+
+### Network caveat
+
+A same-Pod sidecar shares the Pod network namespace, and an ordinary
+`NetworkPolicy` matches the Pod, not the container: it cannot deny the sidecar
+while allowing the agent. Deny cloud metadata and unnecessary local/egress
+destinations at the platform level, and use separate Pods (or explicit Dagger)
+when the agent and the shell genuinely need different network policies.
+
 ## Dagger backend (explicit opt-in)
 
 ```go

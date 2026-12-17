@@ -1040,6 +1040,33 @@ cloud/node credentials (instance roles, metadata endpoints, provider CSI secret
 drivers reachable from the shell) remain platform concerns and require egress and
 identity controls outside this library.
 
+#### Helm integration
+
+`eino-ext` ships **no** Helm chart, library chart or `include` helper: the
+manifest below is a documented snippet to copy into a client chart. The reusable
+sidecar image and any Helm library chart belong to
+[`webcenter-fr/go-mcp-platform`](https://github.com/webcenter-fr/go-mcp-platform).
+The full copy-pasteable StatefulSet and RBAC live in
+[`components/tool/shell/README.md`](../../components/tool/shell/README.md#helm-integration-snippet).
+
+The preflight validates the Pod, not only the container, so the mandatory
+Pod-level fields are:
+
+- `automountServiceAccountToken: false`, with the projected token/CA mounted only
+  in the agent container at `/var/run/secrets/kubernetes.io/serviceaccount`
+  (outside the workspace);
+- no `shareProcessNamespace`, `hostPID`, `hostIPC` or `hostNetwork`;
+- a non-zero `securityContext.fsGroup` shared by both containers;
+- both containers mounting the same `emptyDir` or PVC at `/workspace`, with the
+  same empty `subPath`, read-write, and no mount propagation;
+- the shell mounting only the workspace and a private `/tmp` `emptyDir`;
+- a Role restricted to `get` on `pods` and `create` on `pods/exec` with
+  `resourceNames: [<stable-pod-name>]` — a StatefulSet pod name (`agent-0`),
+  because a Deployment's random pod names would force widening the Role;
+- `POD_NAMESPACE` and `POD_NAME` injected into the agent container, so
+  `shell.Config{}` resolves its target from the environment and `Workdir`
+  defaults to `/workspace`.
+
 **Tenancy limits.** A same-Pod sidecar isolates the agent's environment and
 filesystem, not its network namespace, Pod identity, loopback services or the
 other directories of a shared volume. One Pod is one shell trust domain: use

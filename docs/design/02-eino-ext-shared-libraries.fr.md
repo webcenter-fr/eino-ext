@@ -1061,6 +1061,35 @@ du cloud ou du nœud (rôles d'instance, endpoints de métadonnées, drivers CSI
 secrets accessibles depuis le shell) restent à la charge de la plateforme et
 exigent des contrôles d'egress et d'identité hors de cette librairie.
 
+#### Intégration Helm
+
+`eino-ext` ne fournit **aucun** chart Helm, chart de librairie ni helper
+`include` : le manifeste ci-dessous est un extrait documenté à copier dans le
+chart du client. L'image réutilisable du sidecar et tout chart de librairie Helm
+appartiennent à
+[`webcenter-fr/go-mcp-platform`](https://github.com/webcenter-fr/go-mcp-platform).
+Le StatefulSet et le RBAC complets, copiables tels quels, se trouvent dans
+[`components/tool/shell/README.md`](../../components/tool/shell/README.md#helm-integration-snippet).
+
+Le préflight valide le Pod, pas seulement le conteneur : les champs obligatoires
+au niveau du Pod sont donc :
+
+- `automountServiceAccountToken: false`, avec le token/CA projeté monté
+  uniquement dans le conteneur agent sur
+  `/var/run/secrets/kubernetes.io/serviceaccount` (hors du workspace) ;
+- aucun `shareProcessNamespace`, `hostPID`, `hostIPC` ni `hostNetwork` ;
+- un `securityContext.fsGroup` non nul partagé par les deux conteneurs ;
+- les deux conteneurs montant le même `emptyDir` ou PVC sur `/workspace`, avec le
+  même `subPath` vide, en lecture-écriture et sans propagation de montage ;
+- le shell ne montant que le workspace et un `emptyDir` privé sur `/tmp` ;
+- un Role limité à `get` sur `pods` et `create` sur `pods/exec` avec
+  `resourceNames: [<nom-de-pod-stable>]` — un nom de pod de StatefulSet
+  (`agent-0`), car les noms aléatoires d'un Deployment obligeraient à élargir le
+  Role ;
+- `POD_NAMESPACE` et `POD_NAME` injectés dans le conteneur agent, pour que
+  `shell.Config{}` résolve sa cible depuis l'environnement et que `Workdir` vaille
+  `/workspace` par défaut.
+
 **Limites de location.** Un sidecar dans le même Pod isole l'environnement et le
 système de fichiers de l'agent, pas le namespace réseau, l'identité du Pod, les
 services en loopback ni les autres répertoires d'un volume partagé. Un Pod est un
