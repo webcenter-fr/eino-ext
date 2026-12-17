@@ -21,12 +21,12 @@ type mockMetricAPI struct {
 	rangeErr   error
 }
 
-func (m *mockMetricAPI) Query(ctx context.Context, query string, ts time.Time, opts ...v1.Option) (model.Value, v1.Warnings, error) {
-	return m.queryValue, nil, m.queryErr
+func (m *mockMetricAPI) Query(ctx context.Context, query string, ts time.Time, opts ...v1.Option) (model.Value, v1.Warnings, v1.Infos, error) {
+	return m.queryValue, nil, nil, m.queryErr
 }
 
-func (m *mockMetricAPI) QueryRange(ctx context.Context, query string, r v1.Range, opts ...v1.Option) (model.Value, v1.Warnings, error) {
-	return m.rangeValue, nil, m.rangeErr
+func (m *mockMetricAPI) QueryRange(ctx context.Context, query string, r v1.Range, opts ...v1.Option) (model.Value, v1.Warnings, v1.Infos, error) {
+	return m.rangeValue, nil, nil, m.rangeErr
 }
 
 func newMetricToolWithMock(mock v1.API) *MetricTool {

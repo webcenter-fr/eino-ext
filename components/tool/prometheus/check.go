@@ -68,7 +68,7 @@ func probeInstanceList(instance string) checkup.Result {
 }
 
 func probeMetric(ctx context.Context, client promapi.API, instance string) checkup.Result {
-	_, _, err := client.Query(ctx, "up", time.Time{})
+	_, _, _, err := client.Query(ctx, "up", time.Time{})
 	if err != nil {
 		return checkup.Result{
 			Component: "prometheus_metric",
