@@ -1,12 +1,14 @@
-// Package shell provides an eino shell tool backed by the Dagger engine.
-// It gives LLM agents a secure, sandboxed shell inside an OCI base image
-// (golang, node, python, etc.) with shared caching across agents.
+// Package shell provides an eino tool that executes shell commands in an
+// isolated backend. The Dagger engine backend runs commands in OCI container
+// snapshots selected by project profile. It gives LLM agents a sandboxed shell
+// without touching the host filesystem or the agent process environment.
 //
 // The tool implements both tool.InvokableTool and tool.StreamableTool.
 package shell
 
 import (
 	"regexp"
+	"sync"
 	"time"
 
 	"github.com/cloudwego/eino/components/tool"
@@ -17,18 +19,31 @@ import (
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/workspace"
 )
 
+// Backend identifies the execution environment used by shell_exec.
+type Backend string
+
+const (
+	// BackendDagger executes commands in Dagger container snapshots.
+	BackendDagger Backend = "dagger"
+
+	// DefaultBackend is used when Config.Backend is empty.
+	DefaultBackend Backend = BackendDagger
+)
+
 // Config holds configuration for shell tool instances and profiles.
 type Config struct {
-	BaseImage      string                         `validate:"omitempty" jsonschema:"description=Default OCI base image when no profile matches"`
-	Profiles       map[string]profile.Profile     `validate:"omitempty" jsonschema:"description=Profile overrides keyed by profile name"`
-	Workdir        string                         `validate:"required_without=Workspace" jsonschema:"description=Project workdir to mount into containers (fallback when no workspace owner/repo is given)"`
+	BaseImage      string                         `validate:"omitempty" jsonschema:"description=Default OCI base image when no profile matches (Dagger only)"`
+	Profiles       map[string]profile.Profile     `validate:"omitempty" jsonschema:"description=Profile overrides keyed by profile name (Dagger only)"`
+	Workdir        string                         `validate:"required_without=Workspace" jsonschema:"description=Project workdir mounted into sandbox containers (fallback when no workspace owner/repo is given)"`
 	Workspace      *workspace.Layout              `validate:"omitempty" jsonschema:"description=Session workspace layout shared with the GitHub clone tools"`
-	NetworkPolicy  *egress.Policy                 `validate:"omitempty" jsonschema:"description=Egress network policy for container outbound access"`
-	CacheKey       string                         `validate:"omitempty" jsonschema:"description=Cache volume key prefix for shared installs"`
-	RegistryAuth   map[string]dagger.RegistryAuth `validate:"omitempty" jsonschema:"description=Registry auth credentials keyed by hostname"`
-	Blocklist      []string                       `validate:"omitempty" jsonschema:"description=Custom command blocklist patterns (extend defaults)"`
+	NetworkPolicy  *egress.Policy                 `validate:"omitempty" jsonschema:"description=Dagger HTTP egress proxy policy (soft control: raw TCP tools bypass it)"`
+	CacheKey       string                         `validate:"omitempty" jsonschema:"description=Dagger cache volume key prefix for shared installs"`
+	RegistryAuth   map[string]dagger.RegistryAuth `validate:"omitempty" jsonschema:"description=Dagger registry auth credentials keyed by hostname"`
+	Blocklist      []string                       `validate:"omitempty" jsonschema:"description=Additional command blocklist patterns appended to the defaults"`
 	DefaultTimeout time.Duration                  `validate:"omitempty" jsonschema:"description=Default timeout for command execution"`
-	SessionIdleTTL time.Duration                  `validate:"omitempty,gte=0" jsonschema:"description=Idle TTL for cached session containers (default 1h)"`
+	SessionIdleTTL time.Duration                  `validate:"omitempty,gte=0" jsonschema:"description=Idle TTL for cached Dagger session containers (default 1h)"`
+
+	Backend Backend `json:"backend,omitempty" validate:"omitempty,oneof=dagger" jsonschema:"description=Execution backend: dagger"`
 }
 
 // Params defines the parameters for shell command execution.
@@ -40,9 +55,9 @@ type Params struct {
 	Repo              string   `json:"repo,omitempty" validate:"omitempty" jsonschema:"(optional) Repository name; resolves the session workspace when set with owner"`
 	PersistChanges    bool     `json:"persistChanges,omitempty" jsonschema:"(optional) If true, export container /workspace changes back to the host (excluding .git). Default false: the exec is throwaway."`
 	DryRun            bool     `json:"dryRun,omitempty" jsonschema:"(optional) If true, preview the command without executing"`
-	FilterPattern     string   `json:"filterPattern,omitempty" validate:"omitempty" jsonschema:"(optional) A Go RE2 regex applied on each output line. RE2 does NOT support lookahead (?=...)/(?!...), lookbehind (?<=...)/(?<!...), or backreferences — such patterns return an error. Example: 'error|panic'. Invalid regex returns an error."`
-	Timeout           string   `json:"timeout,omitempty" validate:"omitempty" jsonschema:"(optional) Timeout duration string (e.g. '30s', '5m')"`
-	AllowLocalNetwork *bool    `json:"allowLocalNetwork,omitempty" jsonschema:"(optional) Override to allow local network access for this call"`
+	FilterPattern     string   `json:"filterPattern,omitempty" validate:"omitempty" jsonschema:"(optional) A Go RE2 regex applied on each stdout line. RE2 does NOT support lookahead (?=...)/(?!...), lookbehind (?<=...)/(?<!...), or backreferences — such patterns return an error. Example: 'error|panic'. Invalid regex returns an error."`
+	Timeout           string   `json:"timeout,omitempty" validate:"omitempty,duration" jsonschema:"(optional) Timeout duration string (e.g. '30s', '5m')"`
+	AllowLocalNetwork *bool    `json:"allowLocalNetwork,omitempty" jsonschema:"(optional) Override to allow local network access for this call (Dagger only)"`
 }
 
 // RawExecParams is a trusted, gate-free shell execution request used by the
@@ -59,13 +74,47 @@ type RawExecParams struct {
 	PersistChanges bool          // optional; export container changes back to the host
 }
 
+// execRequest is the backend-neutral execution request built by runInWorkspace.
+type execRequest struct {
+	// Key identifies the cached sandbox session and its workspace bookkeeping.
+	Key sessionKey
+	// WorkspacePath is the workspace directory mounted into the sandbox; it is
+	// also the working directory of the executed command.
+	WorkspacePath string
+	// Command is the validated, non-blocklisted argv to execute.
+	Command []string
+	// Stdin is piped to the command's standard input.
+	Stdin string
+	// PersistChanges exports sandbox changes back to the host (Dagger only).
+	PersistChanges bool
+	// CaptureLimit bounds the retained bytes per stream; zero means the
+	// backend legacy (unbounded) behavior.
+	CaptureLimit int
+}
+
+// execResult is the backend-neutral command outcome. Non-zero exit codes are
+// data, not errors. The Truncated/Total metadata describes capture limits.
+type execResult struct {
+	Stdout          []byte
+	Stderr          []byte
+	ExitCode        int
+	StdoutTruncated bool
+	StderrTruncated bool
+	StdoutTotal     int64
+	StderrTotal     int64
+}
+
 // Tool is an eino tool for executing shell commands.
 type Tool struct {
 	invokable  tool.InvokableTool
 	streamable tool.StreamableTool
-	client     *dagger.Client
+	backend    backend
 	cfg        *Config
 	blocklist  []*regexp.Regexp
 	resolver   *profile.Resolver
 	sessions   *sessionManager
+
+	lifecycleMu sync.RWMutex
+	closed      bool
+	closeErr    error
 }

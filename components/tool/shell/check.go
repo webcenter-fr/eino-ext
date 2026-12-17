@@ -4,91 +4,62 @@ import (
 	"context"
 	"time"
 
+	"emperror.dev/errors"
+
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/checkup"
-	daggerlib "github.com/webcenter-fr/eino-ext/libs/toolkit/dagger"
 )
 
 const checkTimeout = 15 * time.Second
 
 // Check performs a health check against shell configurations.
 func Check(ctx context.Context, cfg *Config) checkup.Results {
+	return checkWithFactory(ctx, cfg, newBackend)
+}
+
+// checkWithFactory is the factory-aware health check used by tests.
+func checkWithFactory(ctx context.Context, cfg *Config, factory backendFactory) checkup.Results {
 	if cfg == nil {
-		return checkup.Results{{
-			Component: "shell_exec",
-			Status:    checkup.StatusError,
-			Error:     "no shell config provided",
-		}}
+		return errorResults("no shell config provided")
 	}
 
-	if cfg.Workdir == "" && cfg.Workspace == nil {
-		return checkup.Results{{
-			Component: "shell_exec",
-			Status:    checkup.StatusError,
-			Error:     "workdir or workspace is required",
-		}}
-	}
-
-	workdir := cfg.Workdir
-	if workdir == "" && cfg.Workspace != nil {
-		workdir = cfg.Workspace.Root
-	}
-
-	daggerCfg := &daggerlib.EngineConfig{
-		RegistryAuth: cfg.RegistryAuth,
-		Workdir:      workdir,
+	normalized, err := normalizeConfig(cfg)
+	if err != nil {
+		return errorResults(err.Error())
 	}
 
 	checkCtx, cancel := context.WithTimeout(ctx, checkTimeout)
 	defer cancel()
 
-	client, err := daggerlib.NewClient(checkCtx, daggerCfg)
+	b, _, err := factory(checkCtx, normalized)
 	if err != nil {
-		return checkup.Results{{
-			Component: "shell_exec",
-			Status:    checkup.StatusError,
-			Error:     err.Error(),
-		}}
-	}
-	defer func() { _ = client.Close() }()
-
-	version, _ := client.Version(checkCtx)
-
-	cont, err := client.Container(checkCtx, "alpine:3.20")
-	if err != nil {
-		return checkup.Results{{
-			Component: "shell_exec",
-			Status:    checkup.StatusError,
-			Error:     err.Error(),
-		}}
+		return errorResults(err.Error())
 	}
 
-	execCont := cont.WithExec([]string{"echo", "ok"})
-	synced, err := execCont.Sync(checkCtx)
-	if err != nil {
-		return checkup.Results{{
-			Component: "shell_exec",
-			Status:    checkup.StatusError,
-			Error:     err.Error(),
-		}}
-	}
+	message, probeErr := b.Check(checkCtx)
+	closeErr := b.Close()
 
-	stdout, err := synced.Stdout(checkCtx)
-	if err != nil {
-		return checkup.Results{{
-			Component: "shell_exec",
-			Status:    checkup.StatusError,
-			Error:     err.Error(),
-		}}
+	if probeErr != nil {
+		if closeErr != nil {
+			probeErr = errors.Append(probeErr, closeErr)
+		}
+		return errorResults(probeErr.Error())
 	}
-
-	msg := "Dagger engine reachable, trivial exec succeeded"
-	if version != "" {
-		msg += ", engine version: " + version
+	if closeErr != nil {
+		return errorResults(closeErr.Error())
 	}
 
 	return checkup.Results{{
 		Component: "shell_exec",
 		Status:    checkup.StatusOK,
-		Message:   msg + ", stdout: " + stdout,
+		Message:   message,
+	}}
+}
+
+// errorResults wraps a probe failure as a single error result.
+func errorResults(message string) checkup.Results {
+	return checkup.Results{{
+		Component: "shell_exec",
+		Status:    checkup.StatusError,
+		Error:     message,
 	}}
 }

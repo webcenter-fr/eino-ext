@@ -112,7 +112,7 @@ func TestConfigDefaults(t *testing.T) {
 	})
 
 	t.Run("base image falls back to alpine", func(t *testing.T) {
-		cfg := &Config{Workdir: "/tmp"}
+		cfg := &Config{Backend: BackendDagger, Workdir: "/tmp"}
 		// Just verify the struct shapes are correct
 		assert.Equal(t, "/tmp", cfg.Workdir)
 		assert.Empty(t, cfg.BaseImage)

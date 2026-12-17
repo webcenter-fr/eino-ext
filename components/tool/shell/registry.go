@@ -4,13 +4,13 @@ import (
 	"context"
 	_ "embed"
 	"io"
+	"regexp"
 
 	"emperror.dev/errors"
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/components/tool/utils"
 
 	safetymw "github.com/webcenter-fr/eino-ext/components/middleware/safety"
-	daggerlib "github.com/webcenter-fr/eino-ext/libs/toolkit/dagger"
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/profile"
 	toolkitsafety "github.com/webcenter-fr/eino-ext/libs/toolkit/safety"
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/validate"
@@ -26,66 +26,107 @@ var (
 	_ io.Closer           = (*Tool)(nil)
 )
 
-// NewShellTool creates a new Tool from the given configuration.
-func NewShellTool(ctx context.Context, cfg *Config) (*Tool, error) {
-	if cfg == nil {
-		cfg = &Config{}
+// ResolveBackend returns the effective backend for a configured selection. An
+// empty selection resolves to DefaultBackend; any other value is returned
+// unchanged so validation rejects unknown backends with an actionable message.
+func ResolveBackend(selected Backend) Backend {
+	if selected == "" {
+		return DefaultBackend
 	}
-	if cfg.DefaultTimeout == 0 {
-		cfg.DefaultTimeout = defaultExecTimeout
+	return selected
+}
+
+// normalizeConfig resolves the effective backend, applies backend-specific
+// defaults, and validates the result. It never mutates the caller's config: the
+// returned value is always a copy.
+func normalizeConfig(cfg *Config) (*Config, error) {
+	normalized := &Config{}
+	if cfg != nil {
+		*normalized = *cfg
 	}
-	if cfg.Workspace != nil {
-		layout, err := workspace.NewLayout(cfg.Workspace)
+	normalized.Backend = ResolveBackend(normalized.Backend)
+
+	if normalized.DefaultTimeout == 0 {
+		normalized.DefaultTimeout = defaultExecTimeout
+	}
+	if normalized.Workspace != nil {
+		layout, err := workspace.NewLayout(normalized.Workspace)
 		if err != nil {
 			return nil, err
 		}
-		cfg.Workspace = layout
+		normalized.Workspace = layout
 	}
-	if err := validate.Struct(cfg); err != nil {
+
+	if normalized.Workdir == "" && normalized.Workspace == nil {
+		return nil, errors.New("workdir or workspace is required: set Config.Workdir to the host project directory or Config.Workspace to share the session workspace")
+	}
+
+	if err := validate.Struct(normalized); err != nil {
 		return nil, err
 	}
+	return normalized, nil
+}
 
-	blocklistPatterns := toolkitsafety.DefaultCommandBlocklist
-	if len(cfg.Blocklist) > 0 {
-		blocklistPatterns = cfg.Blocklist
+// compileBlocklist compiles the default blocklist extended with the configured
+// patterns. Custom patterns never replace the defaults.
+func compileBlocklist(cfg *Config) ([]*regexp.Regexp, error) {
+	patterns := make([]string, 0, len(toolkitsafety.DefaultCommandBlocklist)+len(cfg.Blocklist))
+	patterns = append(patterns, toolkitsafety.DefaultCommandBlocklist...)
+	patterns = append(patterns, cfg.Blocklist...)
+
+	bl, err := toolkitsafety.CompileBlocklist(patterns)
+	if err != nil {
+		return nil, errors.Wrap(err, "invalid shell command blocklist")
 	}
+	return bl, nil
+}
 
-	bl, err := toolkitsafety.CompileBlocklist(blocklistPatterns)
+// NewShellTool creates a new Tool from the given configuration.
+func NewShellTool(ctx context.Context, cfg *Config) (*Tool, error) {
+	return newShellTool(ctx, cfg, newBackend)
+}
+
+// newShellTool is the factory-aware constructor used by tests.
+func newShellTool(ctx context.Context, cfg *Config, factory backendFactory) (*Tool, error) {
+	normalized, err := normalizeConfig(cfg)
 	if err != nil {
 		return nil, err
 	}
 
-	workdir := cfg.Workdir
-	if workdir == "" && cfg.Workspace != nil {
-		workdir = cfg.Workspace.Root
-	}
-	daggerCfg := &daggerlib.EngineConfig{
-		RegistryAuth: cfg.RegistryAuth,
-		Workdir:      workdir,
-	}
-	client, err := daggerlib.NewClient(ctx, daggerCfg)
+	bl, err := compileBlocklist(normalized)
 	if err != nil {
-		return nil, errors.Wrap(err, "failed to create Dagger client")
+		return nil, err
+	}
+
+	b, sessions, err := factory(ctx, normalized)
+	if err != nil {
+		return nil, err
+	}
+	if b == nil {
+		return nil, errors.New("shell backend factory returned no backend")
+	}
+	if sessions == nil {
+		sessions = newSessionManager(nil, normalized)
 	}
 
 	st := &Tool{
-		client:    client,
-		cfg:       cfg,
+		backend:   b,
+		cfg:       normalized,
 		blocklist: bl,
 		resolver:  profile.NewResolver(),
-		sessions:  newSessionManager(client, cfg),
+		sessions:  sessions,
 	}
 
 	invokable, err := utils.InferTool("shell_exec", shellDescription, st.Invoke)
 	if err != nil {
-		_ = client.Close()
+		_ = b.Close()
 		return nil, errors.Wrap(err, "failed to create invokable tool")
 	}
 	st.invokable = invokable
 
 	streamable, err := utils.InferStreamTool("shell_exec", shellDescription, st.InvokeAsStream)
 	if err != nil {
-		_ = client.Close()
+		_ = b.Close()
 		return nil, errors.Wrap(err, "failed to create streamable tool")
 	}
 	st.streamable = streamable
@@ -95,25 +136,42 @@ func NewShellTool(ctx context.Context, cfg *Config) (*Tool, error) {
 
 // NewShellToolsForProfiles creates Tools for each configured profile.
 func NewShellToolsForProfiles(ctx context.Context, cfg *Config) (map[string]*Tool, error) {
+	return newShellToolsForProfiles(ctx, cfg, newBackend)
+}
+
+// newShellToolsForProfiles is the factory-aware profile constructor used by
+// tests.
+func newShellToolsForProfiles(ctx context.Context, cfg *Config, factory backendFactory) (map[string]*Tool, error) {
 	if cfg == nil {
 		return nil, errors.New("config is nil")
 	}
 
-	r := profile.NewResolver()
-	workdir := cfg.Workdir
-	if workdir == "" && cfg.Workspace != nil {
-		workdir = cfg.Workspace.Root
+	normalized, err := normalizeConfig(cfg)
+	if err != nil {
+		return nil, err
 	}
-	profiles, err := r.Resolve(ctx, workdir)
+	if ResolveBackend(normalized.Backend) != BackendDagger {
+		t, err := newShellTool(ctx, normalized, factory)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]*Tool{"default": t}, nil
+	}
+
+	workdir := normalized.Workdir
+	if workdir == "" && normalized.Workspace != nil {
+		workdir = normalized.Workspace.Root
+	}
+	profiles, err := profile.NewResolver().Resolve(ctx, workdir)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to resolve profiles")
 	}
 
-	tools := make(map[string]*Tool)
+	tools := make(map[string]*Tool, len(profiles))
 	for _, p := range profiles {
-		profileCfg := *cfg
+		profileCfg := *normalized
 		profileCfg.BaseImage = p.BaseImage
-		t, err := NewShellTool(ctx, &profileCfg)
+		t, err := newShellTool(ctx, &profileCfg, factory)
 		if err != nil {
 			return nil, errors.Wrapf(err, "failed to create shell tool for profile %q", p.Name)
 		}
@@ -126,16 +184,22 @@ func NewShellToolsForProfiles(ctx context.Context, cfg *Config) (map[string]*Too
 // WriteToolNames returns the tool names of all shell write tools.
 //
 // shell_exec is intentionally NOT a write tool: it executes commands in an
-// isolated, disposable Dagger sandbox and never mutates production systems
-// directly, so it is not gated by the safety middleware. (The command blocklist
-// is still enforced on every execution.)
+// isolated, narrowly targeted sandbox (a dedicated Kubernetes sidecar container
+// or a Dagger container snapshot) and never mutates production systems
+// directly, so it is not gated by the safety middleware. The command blocklist
+// is still enforced on every execution.
 func WriteToolNames() []string {
 	return nil
 }
 
 // NewAllToolsWithSafety creates all shell tools with a pre-configured safety middleware.
 func NewAllToolsWithSafety(ctx context.Context, cfg *Config, safetyCfg *safetymw.Config) ([]tool.InvokableTool, *safetymw.Middleware, error) {
-	shellTool, err := NewShellTool(ctx, cfg)
+	return newAllToolsWithSafety(ctx, cfg, safetyCfg, newBackend)
+}
+
+// newAllToolsWithSafety is the factory-aware variant used by tests.
+func newAllToolsWithSafety(ctx context.Context, cfg *Config, safetyCfg *safetymw.Config, factory backendFactory) ([]tool.InvokableTool, *safetymw.Middleware, error) {
+	shellTool, err := newShellTool(ctx, cfg, factory)
 	if err != nil {
 		return nil, nil, err
 	}
