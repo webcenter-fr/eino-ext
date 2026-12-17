@@ -7,7 +7,7 @@ import (
 )
 
 const (
-	envtestK8sVersion  = "1.34.0"
+	envtestK8sVersion  = "1.37.0"
 	golangciLintTag    = "v2.14.0"
 	govulncheckVersion = "v1.9.0"
 )
@@ -48,7 +48,7 @@ func (m *EinoExt) Lint(ctx context.Context) (string, error) {
 func (m *EinoExt) Test(ctx context.Context) *dagger.File {
 	container := m.goContainer().
 		WithMountedCache("/envtest-assets", dag.CacheVolume("envtest-"+envtestK8sVersion)).
-		WithExec([]string{"bash", "-c", "GOBIN=/usr/local/bin go install sigs.k8s.io/controller-runtime/tools/setup-envtest@v0.24.1"}).
+		WithExec([]string{"bash", "-c", "GOBIN=/usr/local/bin go install sigs.k8s.io/controller-runtime/tools/setup-envtest@v0.25.3"}).
 		WithExec([]string{"bash", "-c", "/usr/local/bin/setup-envtest use " + envtestK8sVersion + " --bin-dir /envtest-assets -p path > /tmp/assets"}).
 		// Run as the distroless nonroot UID so permission-sensitive tests (for
 		// example a read-only directory check) behave as they do on a normal
