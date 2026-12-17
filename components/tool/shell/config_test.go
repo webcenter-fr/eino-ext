@@ -225,6 +225,11 @@ func TestNormalizeConfigValidation(t *testing.T) {
 			cfg:     &Config{Backend: BackendDagger, Workdir: "/srv/project", MaxOutputBytes: 10},
 			wantErr: "maxOutputBytes",
 		},
+		{
+			name:    "negative default timeout",
+			cfg:     &Config{Backend: BackendDagger, Workdir: "/srv/project", DefaultTimeout: -time.Second},
+			wantErr: "DefaultTimeout",
+		},
 	}
 
 	for _, tt := range tests {

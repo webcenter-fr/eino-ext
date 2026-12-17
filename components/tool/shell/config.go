@@ -71,7 +71,7 @@ type Config struct {
 	CacheKey       string                         `validate:"omitempty,excluded_if=Backend kubernetes" jsonschema:"description=Dagger cache volume key prefix (Dagger only)"`
 	RegistryAuth   map[string]dagger.RegistryAuth `validate:"omitempty,excluded_if=Backend kubernetes" jsonschema:"description=Dagger registry auth credentials keyed by hostname (Dagger only)"`
 	Blocklist      []string                       `validate:"omitempty" jsonschema:"description=Additional command blocklist patterns appended to the defaults"`
-	DefaultTimeout time.Duration                  `validate:"omitempty" jsonschema:"description=Default timeout for command execution"`
+	DefaultTimeout time.Duration                  `validate:"omitempty,gt=0" jsonschema:"description=Default timeout for command execution"`
 	SessionIdleTTL time.Duration                  `validate:"omitempty,gte=0,excluded_if=Backend kubernetes" jsonschema:"description=Idle TTL for cached Dagger session containers (default 1h; Dagger only)"`
 
 	Backend        Backend           `json:"backend,omitempty" validate:"omitempty,oneof=dagger kubernetes" jsonschema:"description=Execution backend: kubernetes (default) or dagger (explicit opt-in)"`
