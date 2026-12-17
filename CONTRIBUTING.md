@@ -125,11 +125,15 @@ When implementing OpenSearch-backed tools:
 
 ## Dagger
 
-- The module is pinned to Dagger `v0.21.10` and the
+- The module is pinned to Dagger `v0.21.12` and the
   `disaster37/dagger-library-go@2.0.20` dependencies to commit
   `e205189be6eba617e7bcc870db2e73a04171f38e`.
 - It runs the Go gates only (`lint`, `vet`, `build`, `test`, `vulncheck`,
   `check-components`) plus the opt-in `integration-test`.
+- The Go gates run on the pinned `golang:1.27.5` image (`goImage` in
+  `.dagger/golang.go`) rather than the image derived from the `go` directive:
+  the operator-sdk-extra v3 test dependency forces that directive to `1.27.0`,
+  whose standard library is not patched enough for `vulncheck`.
 - Never call `dag.Golang().Ci()`: it runs `gofumpt -w` over the whole
   repository. Use the module's own `lint`/`test` functions instead.
 

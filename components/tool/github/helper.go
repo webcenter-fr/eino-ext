@@ -12,7 +12,7 @@ import (
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/goccy/go-json"
-	ghlib "github.com/google/go-github/v71/github" // aliased to avoid conflict with package name
+	ghlib "github.com/google/go-github/v93/github" // aliased to avoid conflict with package name
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/fileutil"
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/filter"
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/marshal"
@@ -177,6 +177,16 @@ func stringPtr(s string) *string {
 // boolPtr returns a pointer to the given bool value.
 func boolPtr(b bool) *bool {
 	return &b
+}
+
+// repositoryDefaultBranch returns the default branch configured on the
+// repository. Callers wrap the error with the operation they were performing.
+func repositoryDefaultBranch(ctx context.Context, c *ghlib.Client, owner, repo string) (string, error) {
+	r, _, err := c.Repositories.Get(ctx, owner, repo)
+	if err != nil {
+		return "", err
+	}
+	return r.GetDefaultBranch(), nil
 }
 
 // prefixedRelPaths joins each relative path with prefix and normalizes the

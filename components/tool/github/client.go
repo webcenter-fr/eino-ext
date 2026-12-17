@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"emperror.dev/errors"
-	"github.com/google/go-github/v71/github"
+	"github.com/google/go-github/v93/github"
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/validate"
 )
 
@@ -36,18 +36,22 @@ func NewClient(ctx context.Context, cfg *Config) (*github.Client, error) {
 	} else {
 		httpClient = &http.Client{Timeout: cfg.Timeout}
 	}
-	gh := github.NewClient(httpClient).WithAuthToken(cfg.Token)
+	opts := []github.ClientOptionsFunc{
+		github.WithHTTPClient(httpClient),
+		github.WithAuthToken(cfg.Token),
+	}
 
 	if cfg.BaseURL != "" {
 		uploadURL := cfg.UploadURL
 		if uploadURL == "" {
 			uploadURL = cfg.BaseURL
 		}
-		var err error
-		gh, err = gh.WithEnterpriseURLs(cfg.BaseURL, uploadURL)
-		if err != nil {
-			return nil, errors.Wrap(err, "invalid GHES URLs")
-		}
+		opts = append(opts, github.WithEnterpriseURLs(cfg.BaseURL, uploadURL))
+	}
+
+	gh, err := github.NewClient(opts...)
+	if err != nil {
+		return nil, errors.Wrap(err, "failed to create GitHub client")
 	}
 
 	return gh, nil

@@ -7,7 +7,7 @@ import (
 	"emperror.dev/errors"
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/components/tool/utils"
-	"github.com/google/go-github/v71/github"
+	"github.com/google/go-github/v93/github"
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/confirm"
 )
 
@@ -67,16 +67,14 @@ func (t *ReleaseCreateTool) Invoke(ctx context.Context, params *ReleaseCreatePar
 		return "", err
 	}
 
-	release := &github.RepositoryRelease{
-		TagName:         github.Ptr(params.TagName),
+	rel, _, err := c.Repositories.CreateRelease(ctx, params.Owner, params.Repo, github.CreateReleaseRequest{
+		TagName:         params.TagName,
 		TargetCommitish: stringPtr(params.TargetCommitish),
 		Name:            stringPtr(params.Name),
 		Body:            stringPtr(params.Body),
 		Draft:           boolPtr(params.Draft),
 		Prerelease:      boolPtr(params.Prerelease),
-	}
-
-	rel, _, err := c.Repositories.CreateRelease(ctx, params.Owner, params.Repo, release)
+	})
 	if err != nil {
 		return "", errors.Wrap(err, "failed to create release")
 	}

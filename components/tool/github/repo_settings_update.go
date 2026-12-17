@@ -7,7 +7,6 @@ import (
 	"emperror.dev/errors"
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/components/tool/utils"
-	"github.com/google/go-github/v71/github"
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/confirm"
 )
 
@@ -70,10 +69,10 @@ func (t *RepoSettingsUpdateTool) Invoke(ctx context.Context, params *RepoSetting
 	}
 
 	if params.Description != "" {
-		repo.Description = github.Ptr(params.Description)
+		repo.Description = new(params.Description)
 	}
 	if params.Homepage != "" {
-		repo.Homepage = github.Ptr(params.Homepage)
+		repo.Homepage = new(params.Homepage)
 	}
 	if params.Private != nil {
 		repo.Private = params.Private
@@ -88,7 +87,7 @@ func (t *RepoSettingsUpdateTool) Invoke(ctx context.Context, params *RepoSetting
 		repo.HasWiki = params.HasWiki
 	}
 	if params.DefaultBranch != "" {
-		repo.DefaultBranch = github.Ptr(params.DefaultBranch)
+		repo.DefaultBranch = new(params.DefaultBranch)
 	}
 	if params.AllowSquashMerge != nil {
 		repo.AllowSquashMerge = params.AllowSquashMerge

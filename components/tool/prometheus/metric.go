@@ -130,7 +130,7 @@ func (t *MetricTool) Invoke(ctx context.Context, params *MetricParams) (result s
 			}
 		}
 
-		value, _, err := c.Query(ctx, params.Query, evalTime)
+		value, _, _, err := c.Query(ctx, params.Query, evalTime)
 		if err != nil {
 			return "", errors.Wrap(err, "failed to execute instant query")
 		}
@@ -199,7 +199,7 @@ func (t *MetricTool) Invoke(ctx context.Context, params *MetricParams) (result s
 			return "", errors.New("the time window (end - start) must not exceed 7 days to avoid excessive load; narrow the range and retry")
 		}
 
-		value, _, err := c.QueryRange(ctx, params.Query, promapi.Range{
+		value, _, _, err := c.QueryRange(ctx, params.Query, promapi.Range{
 			Start: start,
 			End:   end,
 			Step:  step,

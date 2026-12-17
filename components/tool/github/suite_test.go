@@ -4,14 +4,19 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/goccy/go-json"
 	"github.com/stretchr/testify/suite"
 )
 
 type GitHubToolTestSuite struct {
 	suite.Suite
 	server *httptest.Server
+
+	mu             sync.Mutex
+	prCreateBodies []map[string]any
 }
 
 func TestGitHubToolSuite(t *testing.T) {
@@ -93,6 +98,12 @@ func (s *GitHubToolTestSuite) SetupSuite() {
 			_, _ = w.Write([]byte(`{"id": 200, "html_url": "https://github.com/testowner/testrepo/pull/10#issuecomment-200"}`))
 		case strings.HasSuffix(path, "/pulls") && strings.Contains(path, "/repos/"):
 			if r.Method == http.MethodPost {
+				body := map[string]any{}
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				s.recordPRCreate(body)
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusCreated)
 				_, _ = w.Write([]byte(`{"number": 11, "title": "New PR", "state": "open", "html_url": "https://github.com/testowner/testrepo/pull/11", "draft": false}`))
@@ -155,6 +166,25 @@ func (s *GitHubToolTestSuite) TearDownSuite() {
 	if s.server != nil {
 		s.server.Close()
 	}
+}
+
+// recordPRCreate stores the decoded body of a POST /pulls request so a test can
+// assert the fields the tool actually sent.
+func (s *GitHubToolTestSuite) recordPRCreate(body map[string]any) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.prCreateBodies = append(s.prCreateBodies, body)
+}
+
+// lastPRCreateBody returns the body of the most recent POST /pulls request and
+// how many such requests the server has received.
+func (s *GitHubToolTestSuite) lastPRCreateBody() (map[string]any, int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.prCreateBodies) == 0 {
+		return nil, 0
+	}
+	return s.prCreateBodies[len(s.prCreateBodies)-1], len(s.prCreateBodies)
 }
 
 func (s *GitHubToolTestSuite) configs() Configs {
