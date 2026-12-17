@@ -16,8 +16,6 @@ import (
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/workspace"
 )
 
-const defaultExecTimeout = 5 * time.Minute
-
 // baseWorkdir returns the directory used for profile detection and as the
 // fallback workspace when no owner/repo is given.
 func (t *Tool) baseWorkdir() string {
@@ -28,6 +26,20 @@ func (t *Tool) baseWorkdir() string {
 		return t.cfg.Workspace.Root
 	}
 	return ""
+}
+
+// isKubernetes reports whether the effective backend is the Kubernetes sidecar.
+func (t *Tool) isKubernetes() bool {
+	return t.cfg != nil && ResolveBackend(t.cfg.Backend) == BackendKubernetes
+}
+
+// captureLimit returns the per-stream capture limit for the selected backend.
+// Dagger keeps its legacy unbounded behavior.
+func (t *Tool) captureLimit() int {
+	if t.isKubernetes() && t.cfg.Kubernetes != nil {
+		return t.cfg.Kubernetes.MaxCaptureBytes
+	}
+	return 0
 }
 
 // resolveWorkspacePath resolves the host directory mounted at /workspace. When
@@ -328,6 +340,7 @@ func (t *Tool) runInWorkspace(
 		Command:        command,
 		Stdin:          stdin,
 		PersistChanges: persist,
+		CaptureLimit:   t.captureLimit(),
 	})
 }
 

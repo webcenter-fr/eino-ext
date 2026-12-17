@@ -1,22 +1,48 @@
 // Package shell provides an eino tool that executes shell commands in an
-// isolated backend. The Dagger engine backend runs commands in OCI container
-// snapshots selected by project profile. It gives LLM agents a sandboxed shell
-// without touching the host filesystem or the agent process environment.
+// isolated backend. The Kubernetes backend runs commands in one pre-deployed
+// sidecar container through pods/exec; the Dagger backend runs them in OCI
+// container snapshots selected by project profile. Both keep the command out of
+// the agent process and filesystem.
 //
 // The tool implements both tool.InvokableTool and tool.StreamableTool.
 package shell
 
 import (
+	"os"
 	"regexp"
 	"sync"
 	"time"
 
 	"github.com/cloudwego/eino/components/tool"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/dagger"
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/egress"
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/profile"
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/workspace"
+)
+
+const (
+	// defaultExecTimeout bounds one command when neither the call nor the
+	// config sets a timeout.
+	defaultExecTimeout = 5 * time.Minute
+	// defaultKubernetesMaxOutputBytes and defaultKubernetesMaxOutputLines bound
+	// what the model sees per stream on the Kubernetes backend.
+	defaultKubernetesMaxOutputBytes = 64 * 1024
+	defaultKubernetesMaxOutputLines = 500
+	// defaultKubernetesMaxCaptureBytes bounds the retained bytes per stream
+	// while the rest of the output keeps draining.
+	defaultKubernetesMaxCaptureBytes = 1 << 20
+	// defaultKubernetesMaxConcurrentExec bounds concurrent execs per Tool.
+	defaultKubernetesMaxConcurrentExec = 4
+	// defaultKubernetesContainer and defaultAgentContainer are the container
+	// names assumed when the environment does not override them.
+	defaultKubernetesContainer = "shell"
+	defaultAgentContainer      = "agent"
+	// defaultKubernetesWorkdir is the shared volume mount point used when no
+	// workdir or workspace is configured on Kubernetes.
+	defaultKubernetesWorkdir = "/workspace"
 )
 
 // Backend identifies the execution environment used by shell_exec.
@@ -25,6 +51,9 @@ type Backend string
 const (
 	// BackendDagger executes commands in Dagger container snapshots.
 	BackendDagger Backend = "dagger"
+	// BackendKubernetes executes commands in one pre-deployed Kubernetes
+	// sidecar container through pods/exec.
+	BackendKubernetes Backend = "kubernetes"
 
 	// DefaultBackend is used when Config.Backend is empty.
 	DefaultBackend Backend = BackendDagger
@@ -32,30 +61,62 @@ const (
 
 // Config holds configuration for shell tool instances and profiles.
 type Config struct {
-	BaseImage      string                         `validate:"omitempty" jsonschema:"description=Default OCI base image when no profile matches (Dagger only)"`
-	Profiles       map[string]profile.Profile     `validate:"omitempty" jsonschema:"description=Profile overrides keyed by profile name (Dagger only)"`
-	Workdir        string                         `validate:"required_without=Workspace" jsonschema:"description=Project workdir mounted into sandbox containers (fallback when no workspace owner/repo is given)"`
-	Workspace      *workspace.Layout              `validate:"omitempty" jsonschema:"description=Session workspace layout shared with the GitHub clone tools"`
-	NetworkPolicy  *egress.Policy                 `validate:"omitempty" jsonschema:"description=Dagger HTTP egress proxy policy (soft control: raw TCP tools bypass it)"`
-	CacheKey       string                         `validate:"omitempty" jsonschema:"description=Dagger cache volume key prefix for shared installs"`
-	RegistryAuth   map[string]dagger.RegistryAuth `validate:"omitempty" jsonschema:"description=Dagger registry auth credentials keyed by hostname"`
+	BaseImage      string                         `validate:"omitempty,excluded_if=Backend kubernetes" jsonschema:"description=Default OCI base image when no profile matches (Dagger only)"`
+	Profiles       map[string]profile.Profile     `validate:"omitempty,excluded_if=Backend kubernetes" jsonschema:"description=Profile overrides keyed by profile name (Dagger only)"`
+	Workdir        string                         `validate:"required_without=Workspace" jsonschema:"description=Workspace directory shared with the selected backend; defaults to /workspace on Kubernetes and is required on Dagger without Workspace"`
+	Workspace      *workspace.Layout              `validate:"omitempty" jsonschema:"description=Session workspace layout shared with the file and GitHub tools"`
+	NetworkPolicy  *egress.Policy                 `validate:"omitempty,excluded_if=Backend kubernetes" jsonschema:"description=Dagger HTTP egress proxy policy (soft control: raw TCP tools bypass it; Dagger only)"`
+	CacheKey       string                         `validate:"omitempty,excluded_if=Backend kubernetes" jsonschema:"description=Dagger cache volume key prefix (Dagger only)"`
+	RegistryAuth   map[string]dagger.RegistryAuth `validate:"omitempty,excluded_if=Backend kubernetes" jsonschema:"description=Dagger registry auth credentials keyed by hostname (Dagger only)"`
 	Blocklist      []string                       `validate:"omitempty" jsonschema:"description=Additional command blocklist patterns appended to the defaults"`
 	DefaultTimeout time.Duration                  `validate:"omitempty" jsonschema:"description=Default timeout for command execution"`
-	SessionIdleTTL time.Duration                  `validate:"omitempty,gte=0" jsonschema:"description=Idle TTL for cached Dagger session containers (default 1h)"`
+	SessionIdleTTL time.Duration                  `validate:"omitempty,gte=0,excluded_if=Backend kubernetes" jsonschema:"description=Idle TTL for cached Dagger session containers (default 1h; Dagger only)"`
 
-	Backend        Backend `json:"backend,omitempty" validate:"omitempty,oneof=dagger" jsonschema:"description=Execution backend: dagger"`
-	MaxOutputBytes int     `json:"maxOutputBytes,omitempty" validate:"omitempty,gte=1024,lte=10485760" jsonschema:"description=Maximum bytes per stream presented to the LLM; zero preserves unlimited output"`
-	MaxOutputLines int     `json:"maxOutputLines,omitempty" validate:"omitempty,gte=10,lte=10000" jsonschema:"description=Maximum lines per stream presented to the LLM; zero preserves unlimited output"`
+	Backend        Backend           `json:"backend,omitempty" validate:"omitempty,oneof=dagger kubernetes" jsonschema:"description=Execution backend: dagger (default) or kubernetes"`
+	Kubernetes     *KubernetesConfig `json:"kubernetes,omitempty" validate:"required_if=Backend kubernetes,excluded_if=Backend dagger" jsonschema:"description=Kubernetes sidecar target and execution limits; required for the Kubernetes backend and forbidden for Dagger"`
+	MaxOutputBytes int               `json:"maxOutputBytes,omitempty" validate:"omitempty,gte=1024,lte=10485760" jsonschema:"description=Maximum bytes per stream presented to the LLM; zero preserves unlimited output"`
+	MaxOutputLines int               `json:"maxOutputLines,omitempty" validate:"omitempty,gte=10,lte=10000" jsonschema:"description=Maximum lines per stream presented to the LLM; zero preserves unlimited output"`
+}
+
+// KubernetesConfig identifies one administrator-owned agent/sidecar pair. The
+// model can never choose the Pod, namespace, container, or identity.
+//
+// Namespace and PodName default from POD_NAMESPACE and POD_NAME/HOSTNAME.
+// Container defaults from SHELL_CONTAINER_NAME or "shell"; AgentContainer
+// defaults from AGENT_CONTAINER_NAME or "agent".
+type KubernetesConfig struct {
+	Namespace          string `json:"namespace,omitempty" validate:"required,hostname_rfc1123,max=63" jsonschema:"description=Namespace of the agent Pod; no LLM override"`
+	PodName            string `json:"podName,omitempty" validate:"required,max=253" jsonschema:"description=Name of the agent Pod; no LLM override"`
+	Container          string `json:"container,omitempty" validate:"required,hostname_rfc1123,max=63" jsonschema:"description=Name of the shell sidecar container (default shell)"`
+	AgentContainer     string `json:"agentContainer,omitempty" validate:"required,hostname_rfc1123,max=63,nefield=Container" jsonschema:"description=Name of the agent container sharing the workspace mount (default agent; must differ from container)"`
+	MaxConcurrentExecs int    `json:"maxConcurrentExecs,omitempty" validate:"omitempty,gte=1,lte=32" jsonschema:"description=Maximum concurrent exec calls per Tool (default 4)"`
+	MaxCaptureBytes    int    `json:"maxCaptureBytes,omitempty" validate:"omitempty,gte=65536,lte=10485760" jsonschema:"description=Maximum captured bytes per stdout/stderr stream (default 1048576; RawExec fails rather than silently truncating)"`
+
+	// RESTConfig authenticates the API and the remotecommand streams. A nil
+	// value uses the in-cluster configuration.
+	RESTConfig *rest.Config `json:"-" validate:"-" jsonschema:"-"`
+	// Clientset optionally supplies a prebuilt client for a custom transport or
+	// for tests. A RESTConfig is still required for remotecommand.
+	Clientset kubernetes.Interface `json:"-" validate:"-" jsonschema:"-"`
+}
+
+// envOr returns the environment value for key, or fallback when it is unset or
+// empty.
+func envOr(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
 }
 
 // Params defines the parameters for shell command execution.
 type Params struct {
 	Command           []string `json:"command" validate:"required,min=1" jsonschema:"(required) The command to execute as an array of strings"`
 	Stdin             string   `json:"stdin,omitempty" validate:"omitempty" jsonschema:"(optional) Text to pipe to the command's standard input (stdin)"`
-	Profile           string   `json:"profile,omitempty" validate:"omitempty" jsonschema:"(optional) Profile name to override default container image"`
+	Profile           string   `json:"profile,omitempty" validate:"omitempty" jsonschema:"(optional) Profile name to override the default container image (Dagger only)"`
 	Owner             string   `json:"owner,omitempty" validate:"omitempty" jsonschema:"(optional) Repository owner; resolves the session workspace when set with repo"`
 	Repo              string   `json:"repo,omitempty" validate:"omitempty" jsonschema:"(optional) Repository name; resolves the session workspace when set with owner"`
-	PersistChanges    bool     `json:"persistChanges,omitempty" jsonschema:"(optional) If true, export container /workspace changes back to the host (excluding .git). Default false: the exec is throwaway."`
+	PersistChanges    bool     `json:"persistChanges,omitempty" jsonschema:"(optional) Dagger only: if true, export container /workspace changes back to the host (excluding .git). Unsupported on Kubernetes, where volume writes are live."`
 	DryRun            bool     `json:"dryRun,omitempty" jsonschema:"(optional) If true, preview the command without executing"`
 	FilterPattern     string   `json:"filterPattern,omitempty" validate:"omitempty" jsonschema:"(optional) A Go RE2 regex applied on each stdout line. RE2 does NOT support lookahead (?=...)/(?!...), lookbehind (?<=...)/(?<!...), or backreferences — such patterns return an error. Example: 'error|panic'. Invalid regex returns an error."`
 	Timeout           string   `json:"timeout,omitempty" validate:"omitempty,duration" jsonschema:"(optional) Timeout duration string (e.g. '30s', '5m')"`

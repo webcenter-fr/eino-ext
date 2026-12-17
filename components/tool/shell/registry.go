@@ -4,6 +4,7 @@ import (
 	"context"
 	_ "embed"
 	"io"
+	"os"
 	"regexp"
 
 	"emperror.dev/errors"
@@ -11,6 +12,7 @@ import (
 	"github.com/cloudwego/eino/components/tool/utils"
 
 	safetymw "github.com/webcenter-fr/eino-ext/components/middleware/safety"
+	"github.com/webcenter-fr/eino-ext/libs/toolkit/fileutil"
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/profile"
 	toolkitsafety "github.com/webcenter-fr/eino-ext/libs/toolkit/safety"
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/validate"
@@ -22,6 +24,9 @@ var shellDescription string
 
 //go:embed prompts/shell_dagger.md
 var shellDaggerDescription string
+
+//go:embed prompts/shell_kubernetes.md
+var shellKubernetesDescription string
 
 var (
 	_ tool.InvokableTool  = (*Tool)(nil)
@@ -60,8 +65,15 @@ func normalizeConfig(cfg *Config) (*Config, error) {
 		normalized.Workspace = layout
 	}
 
+	if normalized.Backend == BackendKubernetes {
+		applyKubernetesDefaults(normalized)
+		if err := validateKubernetesTarget(normalized); err != nil {
+			return nil, err
+		}
+	}
+
 	if normalized.Workdir == "" && normalized.Workspace == nil {
-		return nil, errors.New("workdir or workspace is required: set Config.Workdir to the host project directory or Config.Workspace to share the session workspace")
+		return nil, errors.New("workdir or workspace is required: set Config.Workdir to the shared workspace directory or Config.Workspace to share the session workspace")
 	}
 
 	if err := validate.Struct(normalized); err != nil {
@@ -70,13 +82,76 @@ func normalizeConfig(cfg *Config) (*Config, error) {
 	return normalized, nil
 }
 
+// applyKubernetesDefaults expands the target sub-config, applies its defaults,
+// and defaults the workspace to the shared volume mount point.
+func applyKubernetesDefaults(cfg *Config) {
+	if cfg.Kubernetes == nil {
+		cfg.Kubernetes = &KubernetesConfig{}
+	} else {
+		target := *cfg.Kubernetes
+		cfg.Kubernetes = &target
+	}
+
+	target := cfg.Kubernetes
+	if target.Namespace == "" {
+		target.Namespace = os.Getenv("POD_NAMESPACE")
+	}
+	if target.PodName == "" {
+		target.PodName = envOr("POD_NAME", os.Getenv("HOSTNAME"))
+	}
+	if target.Container == "" {
+		target.Container = envOr("SHELL_CONTAINER_NAME", defaultKubernetesContainer)
+	}
+	if target.AgentContainer == "" {
+		target.AgentContainer = envOr("AGENT_CONTAINER_NAME", defaultAgentContainer)
+	}
+	if target.MaxConcurrentExecs == 0 {
+		target.MaxConcurrentExecs = defaultKubernetesMaxConcurrentExec
+	}
+	if target.MaxCaptureBytes == 0 {
+		target.MaxCaptureBytes = defaultKubernetesMaxCaptureBytes
+	}
+
+	if cfg.MaxOutputBytes == 0 {
+		cfg.MaxOutputBytes = defaultKubernetesMaxOutputBytes
+	}
+	if cfg.MaxOutputLines == 0 {
+		cfg.MaxOutputLines = defaultKubernetesMaxOutputLines
+	}
+
+	if cfg.Workdir == "" && cfg.Workspace == nil {
+		cfg.Workdir = defaultKubernetesWorkdir
+	}
+}
+
+// validateKubernetesTarget reports actionable errors for a missing or unsafe
+// Kubernetes target before any client is created.
+func validateKubernetesTarget(cfg *Config) error {
+	target := cfg.Kubernetes
+	if target == nil {
+		return errors.New("the Kubernetes shell backend requires Config.Kubernetes")
+	}
+	if target.Namespace == "" || target.PodName == "" {
+		return errors.New("no Kubernetes sidecar target is configured: set Config.Kubernetes.Namespace and PodName, the POD_NAMESPACE and POD_NAME (or HOSTNAME) environment variables, or select BackendDagger explicitly with Workdir")
+	}
+
+	root := cfg.Workdir
+	if root == "" && cfg.Workspace != nil {
+		root = cfg.Workspace.Root
+	}
+	if err := fileutil.ValidateRootDir(root); err != nil {
+		return errors.Wrap(err, "invalid Kubernetes workspace root")
+	}
+	return nil
+}
+
 // descriptionFor returns the embedded tool description: the backend-neutral
 // base plus the section describing the selected backend's semantics.
 func descriptionFor(b Backend) string {
 	if b == BackendDagger {
 		return shellDescription + shellDaggerDescription
 	}
-	return shellDescription
+	return shellDescription + shellKubernetesDescription
 }
 
 // compileBlocklist compiles the default blocklist extended with the configured

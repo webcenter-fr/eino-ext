@@ -17,6 +17,9 @@ var (
 	// ErrUnsupportedBackendOption is returned when a per-call option cannot be
 	// honored by the selected backend.
 	ErrUnsupportedBackendOption = errors.Sentinel("shell option is unsupported by the selected backend")
+	// ErrSidecarNotReady is returned when the configured sidecar Pod or
+	// container cannot accept an exec yet.
+	ErrSidecarNotReady = errors.Sentinel("shell sidecar is not ready")
 )
 
 // backend is the execution environment behind shell_exec. It is deliberately
@@ -41,6 +44,12 @@ func newBackend(ctx context.Context, cfg *Config) (backend, *sessionManager, err
 	switch ResolveBackend(cfg.Backend) {
 	case BackendDagger:
 		return newDaggerBackend(ctx, cfg)
+	case BackendKubernetes:
+		b, err := newKubernetesBackend(ctx, cfg)
+		if err != nil {
+			return nil, nil, err
+		}
+		return b, newSessionManager(nil, cfg), nil
 	default:
 		return nil, nil, errors.Errorf("unsupported shell backend %q", cfg.Backend)
 	}

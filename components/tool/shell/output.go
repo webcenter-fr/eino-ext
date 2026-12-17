@@ -1,19 +1,13 @@
 package shell
 
 import (
+	"bytes"
 	"fmt"
 	"regexp"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/redact"
-)
-
-// Presentation limits applied by the Kubernetes backend; Dagger keeps
-// unbounded output unless a host configures its own limits.
-const (
-	defaultKubernetesMaxOutputBytes = 64 * 1024
-	defaultKubernetesMaxOutputLines = 500
 )
 
 // lossyReplacement replaces invalid UTF-8 sequences and NUL bytes in
@@ -173,4 +167,44 @@ func sanitizeText(text string) (string, bool) {
 		lossy = true
 	}
 	return text, lossy
+}
+
+// boundedBuffer captures at most limit bytes of a stream while draining every
+// write, so a slow consumer never backpressures the remote process. Beyond the
+// limit it only counts bytes and flags truncation; it never retains a second
+// copy of the output.
+type boundedBuffer struct {
+	buf       bytes.Buffer
+	limit     int
+	total     int64
+	truncated bool
+}
+
+// Write implements io.Writer. It always reports the full length so the caller
+// keeps draining, and stores only the bytes that fit under the limit.
+func (w *boundedBuffer) Write(p []byte) (int, error) {
+	w.total += int64(len(p))
+	if w.limit <= 0 {
+		w.buf.Write(p)
+		return len(p), nil
+	}
+
+	remaining := w.limit - w.buf.Len()
+	if remaining <= 0 {
+		w.truncated = true
+		return len(p), nil
+	}
+	if len(p) > remaining {
+		w.buf.Write(p[:remaining])
+		w.truncated = true
+		return len(p), nil
+	}
+	w.buf.Write(p)
+	return len(p), nil
+}
+
+// Bytes returns the captured bytes. The buffer is never written again after the
+// stream completes, so no defensive copy is needed.
+func (w *boundedBuffer) Bytes() []byte {
+	return w.buf.Bytes()
 }
