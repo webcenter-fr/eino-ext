@@ -1,10 +1,8 @@
 package shell
 
 import (
-	"bufio"
 	"context"
 	"fmt"
-	"regexp"
 	"strings"
 	"time"
 
@@ -175,32 +173,6 @@ func (t *Tool) dryRunPreview(params *Params) string {
 	)
 }
 
-// renderResult formats a finished execution for the LLM.
-func renderResult(result execResult, stdoutFilter *regexp.Regexp) []string {
-	lines := make([]string, 0, 16)
-
-	scanner := bufio.NewScanner(strings.NewReader(string(result.Stdout)))
-	for scanner.Scan() {
-		line := scanner.Text()
-		if stdoutFilter == nil || stdoutFilter.MatchString(line) {
-			lines = append(lines, line)
-		}
-	}
-
-	if len(result.Stderr) > 0 {
-		lines = append(lines, "[stderr]")
-		lines = append(lines, strings.Split(strings.TrimRight(string(result.Stderr), "\n"), "\n")...)
-	}
-	if result.ExitCode != 0 {
-		lines = append(lines, fmt.Sprintf("[exit code: %d]", result.ExitCode))
-	}
-
-	if len(lines) == 0 {
-		return []string{""}
-	}
-	return lines
-}
-
 // Invoke runs the shell command and returns its output.
 func (t *Tool) Invoke(ctx context.Context, params *Params) (string, error) {
 	if err := validate.Struct(params); err != nil {
@@ -230,7 +202,7 @@ func (t *Tool) Invoke(ctx context.Context, params *Params) (string, error) {
 		return "", err
 	}
 
-	return strings.Join(renderResult(result, re), "\n"), nil
+	return strings.Join(formatResult(result, re, t.cfg.MaxOutputLines, t.cfg.MaxOutputBytes, false), "\n"), nil
 }
 
 // InvokeAsStream runs the shell command and returns a stream reader.
@@ -262,7 +234,7 @@ func (t *Tool) InvokeAsStream(ctx context.Context, params *Params) (*schema.Stre
 		return nil, err
 	}
 
-	return schema.StreamReaderFromArray(renderResult(result, re)), nil
+	return schema.StreamReaderFromArray(formatResult(result, re, t.cfg.MaxOutputLines, t.cfg.MaxOutputBytes, false)), nil
 }
 
 // RawExec runs a command in the sandbox and returns its raw stdout, stderr and

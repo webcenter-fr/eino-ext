@@ -20,6 +20,9 @@ import (
 //go:embed prompts/shell_description.md
 var shellDescription string
 
+//go:embed prompts/shell_dagger.md
+var shellDaggerDescription string
+
 var (
 	_ tool.InvokableTool  = (*Tool)(nil)
 	_ tool.StreamableTool = (*Tool)(nil)
@@ -65,6 +68,15 @@ func normalizeConfig(cfg *Config) (*Config, error) {
 		return nil, err
 	}
 	return normalized, nil
+}
+
+// descriptionFor returns the embedded tool description: the backend-neutral
+// base plus the section describing the selected backend's semantics.
+func descriptionFor(b Backend) string {
+	if b == BackendDagger {
+		return shellDescription + shellDaggerDescription
+	}
+	return shellDescription
 }
 
 // compileBlocklist compiles the default blocklist extended with the configured
@@ -117,14 +129,15 @@ func newShellTool(ctx context.Context, cfg *Config, factory backendFactory) (*To
 		sessions:  sessions,
 	}
 
-	invokable, err := utils.InferTool("shell_exec", shellDescription, st.Invoke)
+	description := descriptionFor(normalized.Backend)
+	invokable, err := utils.InferTool("shell_exec", description, st.Invoke)
 	if err != nil {
 		_ = b.Close()
 		return nil, errors.Wrap(err, "failed to create invokable tool")
 	}
 	st.invokable = invokable
 
-	streamable, err := utils.InferStreamTool("shell_exec", shellDescription, st.InvokeAsStream)
+	streamable, err := utils.InferStreamTool("shell_exec", description, st.InvokeAsStream)
 	if err != nil {
 		_ = b.Close()
 		return nil, errors.Wrap(err, "failed to create streamable tool")

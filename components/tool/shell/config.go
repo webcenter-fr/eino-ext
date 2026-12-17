@@ -43,7 +43,9 @@ type Config struct {
 	DefaultTimeout time.Duration                  `validate:"omitempty" jsonschema:"description=Default timeout for command execution"`
 	SessionIdleTTL time.Duration                  `validate:"omitempty,gte=0" jsonschema:"description=Idle TTL for cached Dagger session containers (default 1h)"`
 
-	Backend Backend `json:"backend,omitempty" validate:"omitempty,oneof=dagger" jsonschema:"description=Execution backend: dagger"`
+	Backend        Backend `json:"backend,omitempty" validate:"omitempty,oneof=dagger" jsonschema:"description=Execution backend: dagger"`
+	MaxOutputBytes int     `json:"maxOutputBytes,omitempty" validate:"omitempty,gte=1024,lte=10485760" jsonschema:"description=Maximum bytes per stream presented to the LLM; zero preserves unlimited output"`
+	MaxOutputLines int     `json:"maxOutputLines,omitempty" validate:"omitempty,gte=10,lte=10000" jsonschema:"description=Maximum lines per stream presented to the LLM; zero preserves unlimited output"`
 }
 
 // Params defines the parameters for shell command execution.

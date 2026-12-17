@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
@@ -153,7 +154,30 @@ func TestInvokeAndStreamThroughBackend(t *testing.T) {
 		chunks = append(chunks, chunk)
 	}
 	assert.Equal(t, []string{"alpha", "beta", "[stderr]", "warning", "[exit code: 3]"}, chunks)
+	assert.Equal(t, out, strings.Join(chunks, "\n"), "buffered stream replay must match Invoke")
 	assert.Equal(t, 2, backend.callCount(), "one exec per invocation")
+}
+
+func TestInvokeAppliesConfiguredOutputLimits(t *testing.T) {
+	var builder strings.Builder
+	for i := 0; i < 40; i++ {
+		builder.WriteString("line of output\n")
+	}
+	backend := &fakeBackend{execFn: func(execRequest) (execResult, error) {
+		return execResult{Stdout: []byte(builder.String())}, nil
+	}}
+	factory, _, _ := newFakeFactory(backend)
+
+	tool, err := newShellTool(context.Background(), &Config{
+		Workdir:        t.TempDir(),
+		MaxOutputLines: 10,
+	}, factory)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = tool.Close() })
+
+	out, err := tool.Invoke(context.Background(), &Params{Command: []string{"run"}})
+	require.NoError(t, err)
+	assert.Contains(t, out, "[stdout truncated: showing 10 of 40 lines")
 }
 
 func TestInvokeRejectsBeforeBackend(t *testing.T) {
