@@ -15,7 +15,16 @@ import (
 	"github.com/goccy/go-json"
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/fileutil"
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/safety"
+	"github.com/webcenter-fr/eino-ext/libs/toolkit/workspace"
 )
+
+// isTraversalError reports whether err rejects a path traversal attempt. The
+// store rejects ".." segments lexically and legacy helpers report an escape, so
+// both messages are accepted.
+func isTraversalError(err error) bool {
+	msg := err.Error()
+	return strings.Contains(msg, "escapes root directory") || strings.Contains(msg, "directory traversal")
+}
 
 // authorized returns a context marking toolName as authorized to execute, the
 // same grant the safety middleware sets after host approval.
@@ -27,7 +36,17 @@ func authorized(toolName string) context.Context {
 // unit tests: a plain context.Background() carries no adk run session, so the
 // session falls back to the sanitized empty-session segment ("session").
 func testSessionDir(workdir string) string {
-	return sessionPath(workdir, "")
+	return testSessionDirFor(workdir, "")
+}
+
+// testSessionDirFor maps a session id to its legacy on-disk namespace.
+func testSessionDirFor(workdir, session string) string {
+	layout := &workspace.Layout{
+		Root:                   workdir,
+		SessionKey:             FileSessionKey,
+		FallbackSessionSegment: legacySessionSegment,
+	}
+	return layout.SessionDirFor(session)
 }
 
 // mustCreateSessionDir pre-creates the session directory for tests that plant
@@ -152,7 +171,7 @@ func TestFileReadPathTraversal(t *testing.T) {
 	read := toolByName(t, tools, "file_read")
 
 	_, err := read.InvokableRun(context.Background(), `{"path": "../../../etc/passwd"}`)
-	if err == nil || !strings.Contains(err.Error(), "escapes root directory") {
+	if err == nil || !isTraversalError(err) {
 		t.Fatalf("expected traversal error, got %v", err)
 	}
 }
@@ -266,8 +285,8 @@ func TestFileReadSessionIsolation(t *testing.T) {
 	// (the same limitation as components/agent/memory tests), so verify the
 	// isolation mechanism directly: each session maps to its own subdirectory,
 	// and no invocation can escape its session directory into another's.
-	alice := sessionPath(cfg.Workdir, "alice")
-	bob := sessionPath(cfg.Workdir, "bob")
+	alice := testSessionDirFor(cfg.Workdir, "alice")
+	bob := testSessionDirFor(cfg.Workdir, "bob")
 	if alice == bob {
 		t.Fatal("distinct sessions must map to distinct directories")
 	}
@@ -279,7 +298,7 @@ func TestFileReadSessionIsolation(t *testing.T) {
 		t.Fatalf("expected not-found error, got %v", err)
 	}
 	// ...nor by traversing out of the session directory.
-	if _, err := read.InvokableRun(context.Background(), `{"path": "../alice/secret.txt"}`); err == nil || !strings.Contains(err.Error(), "escapes root directory") {
+	if _, err := read.InvokableRun(context.Background(), `{"path": "../alice/secret.txt"}`); err == nil || !isTraversalError(err) {
 		t.Fatalf("expected traversal error, got %v", err)
 	}
 }
@@ -383,7 +402,7 @@ func TestFileWritePathTraversal(t *testing.T) {
 	write := toolByName(t, tools, "file_write")
 
 	_, err := write.InvokableRun(context.Background(), `{"path": "../../evil.txt", "content": "evil"}`)
-	if err == nil || !strings.Contains(err.Error(), "escapes root directory") {
+	if err == nil || !isTraversalError(err) {
 		t.Fatalf("expected traversal error, got %v", err)
 	}
 }
@@ -449,13 +468,13 @@ func TestFileWriteSessionIsolation(t *testing.T) {
 
 	// Same limitation as TestFileReadSessionIsolation: verify the session
 	// directory mapping and that writes cannot escape into another session.
-	alice := sessionPath(cfg.Workdir, "alice")
-	bob := sessionPath(cfg.Workdir, "bob")
+	alice := testSessionDirFor(cfg.Workdir, "alice")
+	bob := testSessionDirFor(cfg.Workdir, "bob")
 	if alice == bob {
 		t.Fatal("distinct sessions must map to distinct directories")
 	}
 
-	if _, err := write.InvokableRun(context.Background(), `{"path": "../bob/leak.txt", "content": "leak"}`); err == nil || !strings.Contains(err.Error(), "escapes root directory") {
+	if _, err := write.InvokableRun(context.Background(), `{"path": "../bob/leak.txt", "content": "leak"}`); err == nil || !isTraversalError(err) {
 		t.Fatalf("expected traversal error, got %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(bob, "leak.txt")); !os.IsNotExist(err) {
@@ -557,7 +576,7 @@ func TestFileDeletePathTraversal(t *testing.T) {
 	del := toolByName(t, tools, "file_delete")
 
 	_, err := del.InvokableRun(context.Background(), `{"path": "../../etc/passwd"}`)
-	if err == nil || !strings.Contains(err.Error(), "escapes root directory") {
+	if err == nil || !isTraversalError(err) {
 		t.Fatalf("expected traversal error, got %v", err)
 	}
 }
@@ -777,7 +796,7 @@ func TestFileCopyPathTraversal(t *testing.T) {
 			cp := toolByName(t, tools, "file_copy")
 
 			_, err := cp.InvokableRun(context.Background(), tt.args)
-			if err == nil || !strings.Contains(err.Error(), "escapes root directory") {
+			if err == nil || !isTraversalError(err) {
 				t.Fatalf("expected traversal error, got %v", err)
 			}
 		})
@@ -999,7 +1018,7 @@ func TestFileMovePathTraversal(t *testing.T) {
 			mv := toolByName(t, tools, "file_move")
 
 			_, err := mv.InvokableRun(context.Background(), tt.args)
-			if err == nil || !strings.Contains(err.Error(), "escapes root directory") {
+			if err == nil || !isTraversalError(err) {
 				t.Fatalf("expected traversal error, got %v", err)
 			}
 		})
@@ -1037,7 +1056,7 @@ func TestFileMoveSymlinkSource(t *testing.T) {
 func TestNewAllTools(t *testing.T) {
 	tools, _ := newTestTools(t, nil)
 
-	wantNames := []string{"file_read", "file_write", "file_delete", "file_copy", "file_move"}
+	wantNames := []string{"file_read", "file_write", "file_delete", "file_copy", "file_move", "file_list", "file_glob", "file_search"}
 	if len(tools) != len(wantNames) {
 		t.Fatalf("expected %d tools, got %d", len(wantNames), len(tools))
 	}
@@ -1116,15 +1135,18 @@ func TestNewReadOnlyTools(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if len(tools) != 1 {
-		t.Fatalf("expected 1 tool, got %d", len(tools))
+	wantNames := []string{"file_read", "file_list", "file_glob", "file_search"}
+	if len(tools) != len(wantNames) {
+		t.Fatalf("expected %d tools, got %d", len(wantNames), len(tools))
 	}
-	info, err := tools[0].Info(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Name != "file_read" {
-		t.Fatalf("tool name = %q, want %q", info.Name, "file_read")
+	for i, want := range wantNames {
+		info, err := tools[i].Info(context.Background())
+		if err != nil {
+			t.Fatalf("Info() for tool %d: %v", i, err)
+		}
+		if info.Name != want {
+			t.Fatalf("tool %d name = %q, want %q", i, info.Name, want)
+		}
 	}
 }
 

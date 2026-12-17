@@ -19,21 +19,26 @@ tools, mw, err := shell.NewAllToolsWithSafety(ctx, cfg, nil)
 
 ## Workspace-aware execution
 
-The shell can share the per-session clone workspace used by the GitHub tools:
+The shell can share a session workspace with the file tools, the offload
+middleware and `contextopt`:
 
 ```go
-cfg := &shell.Config{
-    Workspace: &workspace.Layout{
-        Root:           "/var/lib/eino/workspaces",
-        SessionKey:     github.CloneSessionKey,
-        RequireSession: true,
-    },
-}
+store, err := workspace.NewStore(ctx, &workspace.Config{BaseDir: "/pvc/eino"})
+cfg := &shell.Config{Workspace: store.Layout()}
 ```
 
-When a call sets `owner` and `repo`, the container mounts
-`<root>/<session>/<owner>/<repo>` at `/workspace`. Without `owner`/`repo`, the
-tool falls back to `Config.Workdir` so existing hosts keep working.
+Two behaviors follow from `Workspace`:
+
+1. **With `owner` and `repo`** (GitHub clone mode) the container mounts
+   `<root>/<session>/<owner>/<repo>` at `/workspace`; a missing clone fails with
+   a `github_repo_clone` hint and evicts the cached container.
+2. **Without `owner`/`repo`** (general shared-session mode) the container mounts
+   **only** `<root>/<session>` at `/workspace`, never the shared root that
+   contains every session. The directory is created on demand, so an empty
+   session still gets a mount.
+
+With `Workspace == nil`, the tool keeps mounting `Config.Workdir`, so existing
+hosts are unchanged.
 
 ```json
 {
@@ -64,6 +69,21 @@ propagated. The live `.git` directory is **never** exported back, so container
 
 Without `persistChanges`, the exec is a throwaway sandbox run.
 
+### Persistence is GitHub-only
+
+In general shared-session mode (`Workspace` set, no `owner`/`repo`),
+`persistChanges: true` fails closed before any container work:
+
+```text
+persistChanges is not supported for a shared session workspace; filter or
+transform the output to stdout and persist artifacts explicitly with file_write
+```
+
+The Dagger export writes `0755` directories and `0644` files, which would bypass
+the store's permissions and quotas. Filter or transform the output to stdout and
+persist host artifacts explicitly with `file_write` instead. GitHub `owner/repo`
+persistence is unchanged.
+
 ## Parameters
 
 - `command`: the command to execute as an array of strings.
@@ -85,14 +105,39 @@ Without `persistChanges`, the exec is a throwaway sandbox run.
 - No confirmation gate: commands execute directly in the disposable sandbox
   (`shell_exec` is not a write tool). `dryRun=true` still returns a preview.
 - Cached containers are keyed by `{session, profile, baseImage, owner, repo}`,
-  re-mount the workspace on every exec, and are evicted when the workspace is
-  swept or after `SessionIdleTTL` (default 1h).
+  so two sessions never share a container; the workspace is re-mounted on every
+  exec, and entries are evicted when the session/repo directory is swept, when
+  creating a shared session fails, or after `SessionIdleTTL` (default 1h).
+- Profile detection and image resolution use the resolved session/repo path (the
+  request context, never a background one), so the detected toolchain matches
+  what is actually mounted.
+- Workspace files are untrusted data. The shell never treats their content as
+  instructions, and `filterPattern` output is still passed through the blocklist
+  and egress policy.
+
+## Path mapping
+
+Session-relative paths used by the file tools map directly into the sandbox:
+
+| Tool / middleware view | Sandbox view |
+|---|---|
+| `outputs/trunc/kubernetes_pod_log/ab12.txt` | `/workspace/outputs/trunc/kubernetes_pod_log/ab12.txt` |
+| `plans/plan.md` | `/workspace/plans/plan.md` |
+| `content/sha256/<hex>` | `/workspace/content/sha256/<hex>` |
+
+So a pipeline can `grep`, `jq` or `awk` an offloaded artifact with shell
+commands, then `file_write` the reduced result. The shell `stdin` parameter can
+also feed text to `grep`/`jq` without a file.
 
 ## Composability
 
 `RawExec` is a trusted, gate-free primitive that runs a command and returns raw
 stdout/stderr/exit code. It always enforces the blocklist and is intended for
 compositors such as the pipe tool, not direct end users.
+
+`pipe` needs no code change: its zero-value `owner`/`repo` now resolves to the
+current session directory when its shell has a `Workspace`, so pipelines operate
+on the same files as `file_read`.
 
 ## Manual Dagger verification
 

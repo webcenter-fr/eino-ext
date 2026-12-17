@@ -32,27 +32,42 @@ func (t *Tool) baseWorkdir() string {
 }
 
 // resolveWorkspacePath resolves the host directory mounted at /workspace. When
-// owner/repo are set it uses the session workspace layout; otherwise it falls
-// back to cfg.Workdir.
+// owner/repo are set it uses the session workspace layout's repo path. With a
+// configured Workspace and no owner/repo it mounts only the current session
+// directory — never the shared root containing every session. Without a
+// Workspace it falls back to cfg.Workdir.
 func (t *Tool) resolveWorkspacePath(ctx context.Context, owner, repo string) (string, error) {
 	if (owner == "") != (repo == "") {
 		return "", errors.New("owner and repo must be provided together")
 	}
-	if owner == "" && repo == "" {
+	if t.cfg.Workspace == nil {
+		if owner != "" {
+			return "", errors.New("owner/repo require shell.Config.Workspace to be configured")
+		}
 		return t.baseWorkdir(), nil
 	}
-	if t.cfg.Workspace == nil {
-		return "", errors.New("owner/repo require shell.Config.Workspace to be configured")
+	if owner != "" {
+		return t.cfg.Workspace.RepoDir(ctx, owner, repo)
 	}
-	return t.cfg.Workspace.RepoDir(ctx, owner, repo)
+	return t.cfg.Workspace.SessionDir(ctx)
 }
 
-// prepareWorkspace touches the session namespace and fails fast when the
-// workspace was swept mid-session, evicting the stale container cache entry.
-func (t *Tool) prepareWorkspace(ctx context.Context, key sessionKey, workspacePath string, owner, repo string) error {
-	if t.cfg.Workspace == nil || owner == "" || repo == "" {
+// prepareWorkspace prepares the mounted directory and evicts the cached
+// container when it is gone. For owner/repo it requires the existing clone; for
+// the general shared-session mode it creates the empty session directory on
+// demand.
+func (t *Tool) prepareWorkspace(ctx context.Context, key sessionKey, workspacePath, owner, repo string) error {
+	if t.cfg.Workspace == nil {
 		return nil
 	}
+	if owner == "" && repo == "" {
+		if _, err := t.cfg.Workspace.EnsureSessionDir(ctx); err != nil {
+			t.sessions.evict(key)
+			return err
+		}
+		return nil
+	}
+
 	if err := t.cfg.Workspace.Touch(ctx); err != nil {
 		return err
 	}
@@ -67,9 +82,11 @@ func (t *Tool) prepareWorkspace(ctx context.Context, key sessionKey, workspacePa
 	return nil
 }
 
-func (t *Tool) resolveProfile(ctx context.Context, profileName string) (string, string, error) {
+// resolveProfile detects the project profile from the resolved workspace path so
+// the detected image matches what is actually mounted.
+func (t *Tool) resolveProfile(ctx context.Context, profileName, workdir string) (string, string, error) {
 	if profileName == "" {
-		detected, err := t.resolver.Resolve(ctx, t.baseWorkdir())
+		detected, err := t.resolver.Resolve(ctx, workdir)
 		if err != nil {
 			return "", "", errors.Wrap(err, "failed to detect project profile")
 		}
@@ -80,7 +97,7 @@ func (t *Tool) resolveProfile(ctx context.Context, profileName string) (string, 
 		}
 	}
 
-	baseImage, err := t.resolveImage(profileName)
+	baseImage, err := t.resolveImage(ctx, profileName, workdir)
 	if err != nil {
 		return "", "", errors.Wrap(err, "failed to resolve base image")
 	}
@@ -88,14 +105,16 @@ func (t *Tool) resolveProfile(ctx context.Context, profileName string) (string, 
 	return profileName, baseImage, nil
 }
 
-func (t *Tool) resolveImage(profileName string) (string, error) {
+// resolveImage maps a profile name to a base image, consulting the resolved
+// workspace path for detection so no background context bypasses the request.
+func (t *Tool) resolveImage(ctx context.Context, profileName, workdir string) (string, error) {
 	if t.cfg.Profiles != nil {
 		if p, ok := t.cfg.Profiles[profileName]; ok {
 			return p.BaseImage, nil
 		}
 	}
 
-	profiles, err := t.resolver.Resolve(context.Background(), t.baseWorkdir())
+	profiles, err := t.resolver.Resolve(ctx, workdir)
 	if err != nil {
 		return "", err
 	}
@@ -273,7 +292,14 @@ func (t *Tool) runInWorkspace(ctx context.Context, owner, repo, profileName stri
 		return "", "", -1, err
 	}
 
-	resolvedProfile, baseImage, err := t.resolveProfile(ctx, profileName)
+	// General shared-session export is unsupported: the Dagger export writes
+	// 0755 directories and 0644 files, bypassing the store's permissions and
+	// quotas. GitHub owner/repo persistence is unchanged.
+	if persist && t.cfg.Workspace != nil && owner == "" {
+		return "", "", -1, errors.New("persistChanges is not supported for a shared session workspace; filter or transform the output to stdout and persist artifacts explicitly with file_write")
+	}
+
+	resolvedProfile, baseImage, err := t.resolveProfile(ctx, profileName, workspacePath)
 	if err != nil {
 		return "", "", -1, err
 	}

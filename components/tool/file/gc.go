@@ -7,10 +7,14 @@ import (
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/fileutil"
 )
 
-// SessionDir returns the session directory <Workdir>/<session> for the session
-// carried in ctx. With cfg.RequireSession set and no session present it returns
-// an error (fail closed); otherwise it falls back to the "session" segment.
+// SessionDir returns the session directory for the session carried in ctx. With
+// cfg.RequireSession set and no session present it returns an error (fail
+// closed); otherwise it falls back to the legacy "session" segment.
 func SessionDir(ctx context.Context, cfg *Config) (string, error) {
+	cfg, err := newConfig(ctx, cfg)
+	if err != nil {
+		return "", err
+	}
 	return sessionDir(cfg, ctx)
 }
 
@@ -19,6 +23,10 @@ func SessionDir(ctx context.Context, cfg *Config) (string, error) {
 // Invoke on the execute path calls this, and read.go calls it too so read-only
 // sessions stay alive.
 func TouchSession(ctx context.Context, cfg *Config) error {
+	cfg, err := newConfig(ctx, cfg)
+	if err != nil {
+		return err
+	}
 	dir, err := sessionDir(cfg, ctx)
 	if err != nil {
 		return err
@@ -51,6 +59,10 @@ func StartGC(ctx context.Context, cfg *Config, interval time.Duration) {
 	if cfg == nil || cfg.SessionTTL == 0 || interval <= 0 {
 		return
 	}
+	validated, err := newConfig(ctx, cfg)
+	if err != nil {
+		return
+	}
 	go func() {
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
@@ -59,7 +71,7 @@ func StartGC(ctx context.Context, cfg *Config, interval time.Duration) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				fileutil.SweepStaleDirs(cfg.Workdir, cfg.SessionTTL)
+				fileutil.SweepStaleDirs(validated.Workdir, validated.SessionTTL)
 			}
 		}
 	}()

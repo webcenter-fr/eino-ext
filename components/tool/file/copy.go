@@ -132,7 +132,7 @@ func (t *CopyTool) Invoke(ctx context.Context, params *CopyParams) (string, erro
 
 // NewCopyTool creates the file_copy tool against the given configuration.
 func NewCopyTool(ctx context.Context, cfg *Config) (*CopyTool, error) {
-	cfg, err := newConfig(cfg)
+	cfg, err := newConfig(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}

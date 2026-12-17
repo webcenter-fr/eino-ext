@@ -1,5 +1,36 @@
 # Breaking Changes
 
+## workspace: session-scoped shared store, new file tools, shell session mount
+
+New APIs (`workspace.Store`, `workspace.NewOffloadMiddleware`,
+`file_list`, `file_glob`, `file_search`) are additive. `file.Config{Workdir:...}`
+keeps its session key, fallback directory, tool names and behavior.
+
+Behavior changes to review:
+
+- **Security-relevant:** `shell.Config.Workspace` without `owner`/`repo` now
+  mounts the **current session directory** at `/workspace` instead of the whole
+  base root, and creates it on demand. Hosts that relied on the old static
+  shared directory must use `Config.Workdir` with `Workspace = nil`.
+- In that general shared-session mode, `persistChanges: true` now fails closed:
+  the Dagger export writes `0755` directories and `0644` files, bypassing store
+  permissions and quotas. GitHub `owner/repo` persistence is unchanged. Persist
+  host artifacts explicitly with `file_write`.
+- Store-created artifacts use `0600` and directories `0700`. Deployments relying
+  on group/world-readable output must change consumers or export explicitly
+  outside the shared store. `file_write` and offloaded artifacts are UTF-8 text
+  only; NUL/binary content is rejected instead of producing an unreadable
+  artifact.
+- `file.NewAllTools` now returns eight tools in the order `file_read`,
+  `file_write`, `file_delete`, `file_copy`, `file_move`, `file_list`,
+  `file_glob`, `file_search`; `file.NewReadOnlyTools` returns four. Code that
+  indexed the slice by position must switch to `Info().Name`.
+- `file.Config.Workdir` is now `required_without=Store` and mutually exclusive
+  with the new `Store` field; a config with both set is rejected.
+- `go.mod` moves `github.com/bmatcuk/doublestar/v4` to a direct requirement
+  without changing its version. No other module version changes.
+
+
 ## libs/toolkit/egress: working proxy, stricter policy validation
 
 - `NewProxy(pol)` is now `NewProxy(ctx, pol)`. Nothing in this repository called

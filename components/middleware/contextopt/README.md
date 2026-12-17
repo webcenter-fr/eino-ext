@@ -166,6 +166,39 @@ cfg := &contextopt.Config{
 }
 ```
 
+### Filesystem-backed prune with a session workspace
+
+`workspace.Store` implements `contentcomp.Store`, so the same store that backs
+`file_read` and the shell sandbox can hold pruned originals. They land in
+`content/sha256/<hex>` inside the current session and are recovered with the
+exact original bytes:
+
+```go
+store, err := workspace.NewStore(ctx, &workspace.Config{BaseDir: "/pvc/eino"})
+if err != nil {
+    return err
+}
+defer store.Close()
+
+cfg := &contextopt.Config{
+    ContextLimit:     128_000,
+    PruneToolOutputs: true,
+    Backend:          store, // originals live under content/sha256/...
+}
+```
+
+Sessions are isolated: another conversation id cannot resolve the handle. This
+**complements** the offload middleware instead of duplicating it:
+
+| Layer | When it runs | What it does |
+|---|---|---|
+| `workspace.NewOffloadMiddleware` (upstream `reduction`) | immediately after a tool call | spills an oversized result to `outputs/trunc/...` and returns a bounded preview |
+| `contextopt` (this component) | before the next model call | compresses/prunes *history* once the window is under pressure, optionally offloading the original to `content/sha256/...` |
+
+Keep reduction's historical clear phase disabled (`workspace.NewOffloadMiddleware`
+sets `SkipClear`), so history compaction has a single owner. `MemoryStore`
+remains appropriate for tests and ephemeral single-process hosts.
+
 ## Diagnostics & steering (warn-only)
 
 - `VolatileCheck` + `VolatileObserver` report ISO-8601 timestamps, UUIDs and

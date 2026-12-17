@@ -101,7 +101,28 @@ flowchart TB
     middlewares --- libs
     obs --- libs
     ltm --- libs
+
+    subgraph space["session workspace (libs/toolkit/workspace)"]
+        WSTORE["Store<br/>atomic text I/O · quotas · os.Root"]
+        WFILE["file_* tools<br/>read/write/list/glob/search"]
+        WSH["shell_exec<br/>/workspace = current session"]
+        WOFF["offload middleware<br/>upstream reduction"]
+        WCTX["contextopt Backend<br/>content/sha256/..."]
+        WSTORE --> WFILE
+        WSTORE --> WSH
+        WSTORE --> WOFF
+        WSTORE --> WCTX
+    end
+    TOOLS --- space
+    middlewares --- space
 ```
+
+A session-scoped `workspace.Store` is the single filesystem surface shared by
+the file tools, the Dagger shell, the offload middleware and `contextopt`. The
+model keeps only a relative path (for example
+`outputs/trunc/kubernetes_pod_log/ab12cd34.txt`) and reads a line range or a
+search result on demand, which is the "just-in-time context" pattern rather than
+a replacement for conversational or semantic memory.
 
 ---
 
@@ -134,6 +155,15 @@ layers: `cluster` for kubernetes, `instance` for argocd / prometheus / grafana /
 Other families present in the repo: `alertmanager`,
 `shell` (Dagger-backed), `file`, `s3`, `websearch`, `opensearch`,
 `opensearch_retriever`, `pipe`, `convertor`.
+
+The `file` family is `file_read`, `file_write` (atomic overwrite or append),
+`file_delete`, `file_copy`, `file_move`, `file_list`, `file_glob` and
+`file_search`. The three discovery tools are read-only, paged
+(`hasMore`/`nextOffset`), bounded by the workspace store limits, and accept an
+injected `workspace.Store` so the same session files are visible to `shell_exec`
+under `/workspace`. `file_read`, `file_list`, `file_glob` and `file_search` are
+never offloaded, which prevents a large page from being replaced by a path to a
+path.
 
 **Contract for write tools** (documented on every `WriteToolNames()`): every name
 listed there **MUST honor `dryRun=true` as a no-side-effect preview** — the
@@ -572,6 +602,37 @@ flowchart LR
 
 ---
 
+### 6.5 Immediate offload vs later compaction
+
+Two different problems share the same store:
+
+| Layer | Trigger | Effect |
+|---|---|---|
+| `workspace.NewOffloadMiddleware` (upstream `adk/middlewares/reduction`) | right after a tool call returns | a result above `MaxInlineBytes` is written to `outputs/trunc/<tool>/<hash>.txt` and replaced by a bounded preview plus the relative path |
+| `contextopt` (this section) | before the next model call, when the window is under pressure | compresses and prunes history; with `Config.Backend` the original is kept at `content/sha256/<hex>` and recoverable via `RestorePruned` |
+
+Offload answers "this single result is too big to carry"; compaction answers
+"the accumulated history no longer fits". Keeping both, with reduction's
+historical clear phase disabled (`SkipClear: true`), avoids two competing
+pruning policies. Pruning stays reversible because the same `workspace.Store`
+satisfies `contentcomp.Store`.
+
+```mermaid
+flowchart LR
+    T["tool result"] --> R{"reduction<br/>len > MaxInlineBytes?"}
+    R -->|no| INLINE["keep inline"]
+    R -->|yes| SPILL["Store.Write<br/>outputs/trunc/..." ]
+    SPILL --> PREVIEW["preview + relative path"]
+    INLINE --> H["history"]
+    PREVIEW --> H
+    H --> C{"contextopt<br/>window pressure?"}
+    C -->|no| MODEL["model call"]
+    C -->|yes| PRUNE["compress / prune<br/>Store.Put content/sha256/..."]
+    PRUNE --> MODEL
+    MODEL --> FR["file_read(path, line range)"]
+    FR --> H
+```
+
 ## 7. Cost saving & observability
 
 ### 7.1 `callbacks/activity` — the live activity stream
@@ -848,54 +909,66 @@ type SupervisorConfig struct {
 | `egress` | policy-driven HTTP/HTTPS egress proxy — « local network forbidden by default » (RFC1918, IPv6 ULA, link-local, loopback, CGNAT, unspecified and cloud-metadata blocks) with allowlist; for Dagger containers | `Policy{AllowHosts, AllowCIDRs, AllowLocalNetwork, DefaultDeny}`, `Policy.Allows(host, ip)`, `Policy.ProxyEnv(proxyURL)`, `NewProxy(ctx, pol)`, `Proxy.Serve(ctx, ln)`, `Proxy.Addr`, `Proxy.EnvVars` |
 | `osclient` | shared constructor for the OpenSearch v4 client across indexer/retriever/loader/memory components | `Config{URLs, Username, Password, TLSSkipVerify}`, `New(ctx, cfg, timeout)` |
 | `dagger` | wrapper around the Dagger engine client (OCI containers, shared cache volumes, egress-proxy bindings, workspace mount/export) | `EngineConfig{RegistryAuth, LogOutput, Workdir}`, `NewClient(ctx, cfg)`, `Client.Container(ctx, baseImage, opts...)`, `WithWorkspace/WithWorkdir/WithCacheVolume/WithProfileCaches/WithEgressPolicy/WithUser/WithRegistryAuth`, `Client.EgressProxyService(ctx, pol)`, `ErrEgressProxyUnavailable`, `Client.ExportWorkspace(ctx, container, hostPath)`, `CacheKeyForProfile/Tool`, `CacheMountsForProfile` |
-| `workspace` | shared session workspace layout for GitHub clones and Dagger shell sandboxes: session hashing, owner/repo resolution, path validation, touch/GC, stat-and-exist | `Layout{Root, SessionKey, RequireSession}`, `NewLayout`, `SessionDir`, `RepoDir`, `Touch`, `StartGC`, `Exists`, `ResolvePath` |
+| `workspace` | session workspace: layout for GitHub clones and Dagger sandboxes, plus a secure artifact `Store` implementing `adk/filesystem.Backend` and `contentcomp.Store`, and the offload middleware factory | `Layout{Root, SessionKey, RequireSession, FallbackSessionSegment}`, `NewLayout`, `SessionDir`, `EnsureSessionDir`, `RepoDir`, `Touch`, `StartGC`, `Exists`, `ResolvePath`; `Config`, `DefaultConfig`, `NewStore`, `Store.ReadFile/WriteFile/Edit/List/Glob/Search/Put/Get/DeleteSessionFor/StartGC/Close`, `ErrSessionRequired/ErrInvalidPath/ErrNotFound/ErrFileTooLarge/ErrQuotaExceeded/ErrBinaryContent/ErrResultTooLarge/ErrClosed`, `NewOffloadMiddleware`, `OffloadConfig`, `CheckStore` |
 | `profile` | project-type detection + base-image selection for Dagger-backed shell sandboxes (marker files: go.mod, package.json, pyproject.toml, pom.xml, Cargo.toml, composer.json, …) | `Profile{Name, BaseImage, SystemPrompt, InstallCmd, ToolPresets, Env}`, `Resolver{ImageMap}`, `NewResolver(opts...)`, `Resolver.Resolve(ctx, workdir)`, `DefaultImageMap`, `WithImageOverrides` |
 
-### 10.1 Workspace data flow (host clone ↔ Dagger container)
+### 10.1 Workspace data flow (store, shell, offload, contextopt)
 
-The host filesystem is the single source of truth. The GitHub tools write to
-`<Root>/<session>/<owner>/<repo>`; the shell tool mounts that same directory at
-`/workspace` on every exec. Container writes are throwaway unless the call opts
-into `persistChanges`, which exports `/workspace` to a temporary directory and
-syncs the non-`.git` entries back onto the host. `.git` is mounted into the
-container but never exported back.
+The host filesystem is the single source of truth. Two layouts coexist:
+
+- the historical GitHub clone layout `<Root>/<session>/<owner>/<repo>`, mounted
+  by `shell_exec` when `owner`/`repo` are given; container writes are throwaway
+  unless the call opts into `persistChanges`, which exports `/workspace` and
+  syncs the non-`.git` entries back (`persistChanges` is refused in general
+  shared-session mode);
+- the artifact store layout `<BaseDir>/<session-hash>/{plans,logs,outputs,content}`,
+  written by the file tools, the offload middleware and `contextopt`, and
+  mounted at `/workspace` **as the session directory only** by `shell_exec` when
+  no `owner`/`repo` is given.
+
+Only session-relative paths cross the tool/LLM boundary, so the same path works
+in `file_read` and as `/workspace/<path>` in the sandbox.
 
 ```mermaid
 flowchart LR
     subgraph host["Host filesystem (source of truth)"]
-        ROOT["workspace root<br/>&lt;Root&gt;/&lt;session&gt;/&lt;owner&gt;/&lt;repo&gt;"]
-        GIT[".git (live refs)"]
-        ROOT --- GIT
+        ROOT["layout root<br/>&lt;Root&gt;/&lt;session&gt;/&lt;owner&gt;/&lt;repo&gt;"]
+        SDIR["store session dir<br/>&lt;BaseDir&gt;/&lt;session-hash&gt;/"]
+        ROOT --- GIT[".git (live refs)"]
     end
 
-    subgraph github["components/tool/github"]
+    subgraph tools["tools"]
         CLONE["github_repo_clone"]
-        EDIT["file_write / file_edit / delete / copy / move"]
-        STATUS["status / diff"]
-        PUSH["github_commit_push (gated)"]
+        GEDIT["github file_* (clone)"]
+        FEDIT["file_read/write/list/glob/search"]
+        EXEC["shell_exec<br/>owner + repo"]
+        SEXEC["shell_exec<br/>no owner/repo"]
     end
 
-    subgraph shell["components/tool/shell"]
-        EXEC["shell_exec<br/>owner + repo"]
-        PERSIST{"persistChanges?"}
+    subgraph mw["middleware"]
+        OFF["offload (upstream reduction)"]
+        CTX["contextopt Backend"]
     end
 
     subgraph dagger["Dagger engine"]
-        WS["/workspace mount<br/>(fresh Host().Directory on every exec)"]
-        TMP["temporary export dir"]
+        WSR["/workspace = clone"]
+        WSS["/workspace = session"]
     end
 
     CLONE --> ROOT
-    EDIT --> ROOT
-    STATUS --> ROOT
-    ROOT --> PUSH
-    ROOT -->|"Host().Directory"| WS
-    EXEC --> WS
-    WS --> PERSIST
-    PERSIST -- "false (default)" --> DROP["throwaway container layer"]
-    PERSIST -- "true" --> TMP
-    TMP -->|"sync non-.git entries<br/>(deletions propagated)"| ROOT
-    GIT -. "never exported" .-> TMP
+    GEDIT --> ROOT
+    ROOT -->|"Host().Directory"| WSR
+    EXEC --> WSR
+    FEDIT --> SDIR
+    SEXEC -->|"Host().Directory"| WSS
+    WSS --- SDIR
+    OFF -->|"Store.Write outputs/trunc/..."| SDIR
+    CTX -->|"Store.Put content/sha256/..."| SDIR
+    WSR -->|"persistChanges=true (clone only)"| ROOT
+    WSR -->|"false (default)"| DROP["throwaway layer"]
+    SDIR -->|"preview + relative path"| MODEL["model context"]
+    MODEL --> FEDIT
+    MODEL --> SEXEC
 ```
 
 Other `libs/`:
@@ -1255,3 +1328,74 @@ whose array is shorter keeps its aligned values and appends one warning naming
 the metric. `positiveRatio` returns nil unless both operands exist and the
 denominator is strictly positive, which keeps JSON free of `NaN`/`Inf` and
 prevents a zero denominator from reading as "no skew".
+
+### 14.10 Inside `workspace.Store`: confinement, atomicity, paging, GC
+
+`Store` is the only writer of a session directory, which lets it make a small,
+explicit set of guarantees.
+
+**Session resolution and locking.** `resolveSession` reads the ADK session value
+(`session_id` by default) and maps it through `Layout.SessionSegmentFor`: a
+non-empty id becomes the first 16 hex characters of its SHA-256, an empty id
+becomes `FallbackSessionSegment` and fails closed when `RequireSession` is set.
+The segment is validated as a single path component before any join. Locks live
+in a ref-counted map of `sync.RWMutex` (modelled on `memory/session`), so reads
+and searches take `RLock`, writes/edit/delete/GC take `Lock`, and an entry is
+dropped when the last reference is released — the map cannot grow. The map lock
+is never held during filesystem I/O.
+
+**Confinement.** Tool paths are normalized first (`normalizeRelPath`): absolute
+Unix/Windows/UNC paths, backslashes, NUL bytes, `..` segments, `.git` and
+`.workspace` are rejected. Each component is then `Lstat`ed and any symlink is
+rejected. The actual read/write/rename **and every tree walk** (list, glob,
+search, quota accounting) runs through `os.Root` opened on the session
+directory, so even a component swapped for a symlink between check and use
+cannot escape the root. Every root is closed with the operation.
+
+**Atomic writes and quotas.** An overwrite writes to
+`.workspace/tmp/<uuid>.tmp` with mode `0600`, `fsync`s, closes, then renames over
+the target in the same directory; readers never observe a partial file and a
+failed write leaves the previous content intact (the temp file is removed best
+effort). Appends are a single `O_APPEND` write plus `fsync` under the exclusive
+session lock, which is why concurrent appends produce exactly the expected byte
+count, and an append is rejected when it would grow the file past
+`MaxFileBytes`. Quotas (`MaxFileBytes`, `MaxSessionBytes`, `MaxFiles`) are
+checked before the mutation, account for replacement of the existing target by
+walking the session directory through the root (skipping `.git` and
+`.workspace`), and are documented as best-effort guarantees for cooperating
+writers of one store.
+
+**Backend vs paged API.** `LsInfo`, `Read`, `GrepRaw` and `GlobInfo` implement
+`adk/filesystem.Backend` and return `ErrResultTooLarge` rather than silently
+truncating. `List`, `Glob` and `Search` are the bounded, model-facing variants:
+`List` sorts `ReadDir` names, `Glob` walks lexically with `doublestar.Match` and
+stops as soon as `offset+limit+1` matches exist, and `Search` walks files (skipping
+symlinks, `.git`, `.workspace`, binaries, non-regular and oversized files),
+merges overlapping context windows, and streams matches into a collector that
+enforces `MaxPageEntries` and `MaxResultBytes`. An over-budget single match
+clips its content on a UTF-8 boundary and sets `truncated`; a path is never
+clipped. `context.Err()` is checked on every walked entry.
+
+**Content addressing.** `Put` uses `contentcomp.ContentKey` (no duplicated
+hashing), rejects anything but `sha256:<64 lowercase hex>`, maps it to
+`content/sha256/<hex>` and skips the write when the file already exists, so it is
+idempotent and safe under concurrency. Like every store write it accepts UTF-8
+text only: NUL/binary content fails with `ErrBinaryContent` at write time, so a
+reference accepted by `Put` is always recoverable. `Get` verifies `Ref.Size`
+only when it is positive, because `contextopt.RestorePruned` rebuilds the ref
+from the key alone.
+
+**GC and lifecycle.** `StartGC` (or `StartGCWithInterval`) is a no-op for a zero
+TTL or non-positive interval, sweeps immediate children of `BaseDir`, re-checks
+staleness under the session write lock before `RemoveAll`, and stops on context
+cancellation or `Close`. Every successful operation — reads included — touches
+the session directory, so GC never depends on nested mtimes. `Close` is
+idempotent, refuses new work with `ErrClosed`, cancels GC, waits for in-flight
+operations (an operation gate held for reading vs `Close`'s write lock) and
+removes only the temporary root it created itself.
+
+**Why not distributed.** Atomic replacement and in-process locks cannot provide
+cross-pod transactions or a hard shared quota: a PVC can be written by other
+processes. Deployments get volume quotas, encryption and a TTL comfortably
+longer than active sessions; multi-process correctness relies on atomic-write
+and idempotence semantics only.

@@ -10,27 +10,16 @@ import (
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/fileutil"
 )
 
-// sessionPath returns the session-scoped directory path: <Workdir>/<segment>.
-// An empty session falls back to the "session" segment; a non-empty session is
-// hashed via fileutil.SessionDirName so distinct session ids never collide
-// after sanitising.
-func sessionPath(workdir, session string) string {
-	segment := "session"
-	if session != "" {
-		segment = fileutil.SessionDirName(session)
-	}
-	return filepath.Join(workdir, segment)
-}
-
-// sessionDir derives the session directory from ctx. It fails closed when
-// cfg.RequireSession is true and no session id is present, before any directory
-// creation.
+// sessionDir derives the session directory from ctx through the effective
+// workspace layout. It fails closed when the layout requires a session and none
+// is present, before any directory creation.
 func sessionDir(cfg *Config, ctx context.Context) (string, error) {
-	session := fileutil.SessionFromContext(ctx, FileSessionKey)
-	if session == "" && cfg.RequireSession {
-		return "", errors.Errorf("a session is required but none was found in the invocation context; set the adk session value %q", FileSessionKey)
+	layout := cfg.store.Layout()
+	session := fileutil.SessionFromContext(ctx, layout.SessionKey)
+	if session == "" && layout.RequireSession {
+		return "", errors.Errorf("a session is required but none was found in the invocation context; set the adk session value %q", layout.SessionKey)
 	}
-	return sessionPath(cfg.Workdir, session), nil
+	return layout.SessionDirFor(session), nil
 }
 
 // resolvePath resolves relPath within the session directory derived from the
@@ -45,7 +34,7 @@ func resolvePath(cfg *Config, ctx context.Context, relPath string, createDirs bo
 	}
 
 	if createDirs {
-		if err := os.MkdirAll(root, 0o755); err != nil {
+		if err := os.MkdirAll(root, 0o700); err != nil {
 			return "", errors.Wrapf(err, "failed to create session directory %q", root)
 		}
 	}
