@@ -106,6 +106,20 @@ func (s *GitHubToolTestSuite) TestPRCreate() {
 	s.Contains(result, `"created": true`)
 	s.Contains(result, `"number": 11`)
 
+	// The create request omits base, so the tool must resolve the repository
+	// default branch and send it explicitly: v93 requires a base value.
+	createBody, creates := s.lastPRCreateBody()
+	s.Require().NotNil(createBody)
+	s.Equal("main", createBody["base"])
+	s.Equal("feature-x", createBody["head"])
+
+	// A default-branch lookup failure must abort before any create request.
+	_, err = tool.InvokableRun(safety.WithExecutionAuthorized(ctx, "github_pr_create"), `{"instance": "test", "owner": "testowner", "repo": "missingrepo", "title": "New PR", "head": "feature-x", "confirmed": true}`)
+	s.Error(err)
+	s.Contains(err.Error(), "failed to get repository default branch")
+	_, createsAfter := s.lastPRCreateBody()
+	s.Equal(creates, createsAfter)
+
 	_, err = tool.InvokableRun(ctx, `{"instance": "test", "owner": "testowner", "repo": "testrepo", "title": "New PR", "head": "feature-x"}`)
 	s.Error(err)
 }

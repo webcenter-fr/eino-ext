@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/disaster37/operator-sdk-extra/v2/pkg/helper"
+	"github.com/disaster37/operator-sdk-extra/v3/pkg/helper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/toolutil"

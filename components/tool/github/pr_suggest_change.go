@@ -7,7 +7,7 @@ import (
 	"emperror.dev/errors"
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/components/tool/utils"
-	"github.com/google/go-github/v71/github"
+	"github.com/google/go-github/v93/github"
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/confirm"
 )
 
@@ -63,11 +63,11 @@ func (t *PRSuggestChangeTool) Invoke(ctx context.Context, params *PRSuggestChang
 		return "", err
 	}
 
-	comment, _, err := c.PullRequests.CreateComment(ctx, params.Owner, params.Repo, params.Number, &github.PullRequestComment{
-		CommitID: github.Ptr(params.CommitID),
-		Path:     github.Ptr(params.FilePath),
-		Line:     github.Ptr(params.Line),
-		Body:     github.Ptr(params.Body),
+	comment, _, err := c.PullRequests.CreateComment(ctx, params.Owner, params.Repo, params.Number, github.CreatePullRequestCommentRequest{
+		CommitID: params.CommitID,
+		Path:     params.FilePath,
+		Line:     new(params.Line),
+		Body:     params.Body,
 	})
 	if err != nil {
 		return "", errors.Wrap(err, "failed to create PR review comment")

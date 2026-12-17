@@ -8,7 +8,7 @@ import (
 
 	"emperror.dev/errors"
 	"github.com/eino-contrib/jsonschema"
-	"github.com/google/go-github/v71/github"
+	"github.com/google/go-github/v93/github"
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/fileutil"
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/toolutil"
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/validate"

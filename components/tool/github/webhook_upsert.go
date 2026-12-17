@@ -10,7 +10,7 @@ import (
 	"emperror.dev/errors"
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/components/tool/utils"
-	"github.com/google/go-github/v71/github"
+	"github.com/google/go-github/v93/github"
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/confirm"
 )
 
@@ -83,8 +83,8 @@ func (t *WebhookUpsertTool) Invoke(ctx context.Context, params *WebhookUpsertPar
 
 	hook := &github.Hook{
 		Config: &github.HookConfig{
-			URL:         github.Ptr(params.HookURL),
-			ContentType: github.Ptr(contentType),
+			URL:         new(params.HookURL),
+			ContentType: new(contentType),
 			Secret:      stringPtr(params.Secret),
 		},
 		Events: events,

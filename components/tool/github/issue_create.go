@@ -7,7 +7,7 @@ import (
 	"emperror.dev/errors"
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/components/tool/utils"
-	"github.com/google/go-github/v71/github"
+	"github.com/google/go-github/v93/github"
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/confirm"
 )
 
@@ -57,15 +57,12 @@ func (t *IssueCreateTool) Invoke(ctx context.Context, params *IssueCreateParams)
 		return "", err
 	}
 
-	labels := labelList(params.Labels)
-	issueReq := &github.IssueRequest{
-		Title:    github.Ptr(params.Title),
+	issue, _, err := c.Issues.Create(ctx, params.Owner, params.Repo, github.CreateIssueRequest{
+		Title:    params.Title,
 		Body:     stringPtr(params.Body),
 		Assignee: stringPtr(params.Assignee),
-		Labels:   &labels,
-	}
-
-	issue, _, err := c.Issues.Create(ctx, params.Owner, params.Repo, issueReq)
+		Labels:   labelList(params.Labels),
+	})
 	if err != nil {
 		return "", errors.Wrap(err, "failed to create issue")
 	}
