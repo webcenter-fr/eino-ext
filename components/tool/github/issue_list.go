@@ -7,7 +7,7 @@ import (
 	"emperror.dev/errors"
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/components/tool/utils"
-	"github.com/google/go-github/v71/github"
+	"github.com/google/go-github/v93/github"
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/filter"
 )
 
@@ -94,7 +94,7 @@ func (t *IssueListTool) Invoke(ctx context.Context, params *IssueListParams) (re
 	}
 
 	issues, err := paginateList(func(page int) ([]*github.Issue, *github.Response, error) {
-		opts.Page = page
+		opts.ListOptions.Page = page
 		return c.Issues.ListByRepo(ctx, params.Owner, params.Repo, opts)
 	}, params.MaxPages)
 	if err != nil {

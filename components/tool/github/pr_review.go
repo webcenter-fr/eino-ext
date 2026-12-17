@@ -7,7 +7,7 @@ import (
 	"emperror.dev/errors"
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/components/tool/utils"
-	"github.com/google/go-github/v71/github"
+	"github.com/google/go-github/v93/github"
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/confirm"
 )
 
@@ -61,7 +61,7 @@ func (t *PRReviewTool) Invoke(ctx context.Context, params *PRReviewParams) (resu
 	}
 
 	review, _, err := c.PullRequests.CreateReview(ctx, params.Owner, params.Repo, params.Number, &github.PullRequestReviewRequest{
-		Event: github.Ptr(params.Event),
+		Event: new(params.Event),
 		Body:  stringPtr(params.Body),
 	})
 	if err != nil {

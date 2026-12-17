@@ -7,7 +7,7 @@ import (
 	"emperror.dev/errors"
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/components/tool/utils"
-	"github.com/google/go-github/v71/github"
+	"github.com/google/go-github/v93/github"
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/confirm"
 )
 
@@ -58,10 +58,22 @@ func (t *PRCreateTool) Invoke(ctx context.Context, params *PRCreateParams) (resu
 		return "", err
 	}
 
-	pr, _, err := c.PullRequests.Create(ctx, params.Owner, params.Repo, &github.NewPullRequest{
-		Title: github.Ptr(params.Title),
-		Head:  github.Ptr(params.Head),
-		Base:  stringPtr(params.Base),
+	base := params.Base
+	if base == "" {
+		defaultBranch, err := repositoryDefaultBranch(ctx, c, params.Owner, params.Repo)
+		if err != nil {
+			return "", errors.Wrap(err, "failed to get repository default branch")
+		}
+		base = defaultBranch
+	}
+	if base == "" {
+		return "", errors.New("repository default branch is empty; specify base explicitly")
+	}
+
+	pr, _, err := c.PullRequests.Create(ctx, params.Owner, params.Repo, github.CreatePullRequest{
+		Title: new(params.Title),
+		Head:  params.Head,
+		Base:  base,
 		Body:  stringPtr(params.Body),
 		Draft: boolPtr(params.Draft),
 	})

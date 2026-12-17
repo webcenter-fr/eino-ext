@@ -9,7 +9,7 @@ import (
 	"github.com/cloudwego/eino/components/tool/utils"
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
-	"github.com/google/go-github/v71/github"
+	"github.com/google/go-github/v93/github"
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/confirm"
 )
 
@@ -80,11 +80,11 @@ func (t *BranchCreateTool) createRemoteBranch(ctx context.Context, params *Branc
 	if params.BaseBranch != "" {
 		baseRef = fmt.Sprintf("refs/heads/%s", params.BaseBranch)
 	} else {
-		repo, _, err := c.Repositories.Get(ctx, params.Owner, params.Repo)
+		defaultBranch, err := repositoryDefaultBranch(ctx, c, params.Owner, params.Repo)
 		if err != nil {
 			return "", errors.Wrap(err, "failed to get repository")
 		}
-		baseRef = fmt.Sprintf("refs/heads/%s", repo.GetDefaultBranch())
+		baseRef = fmt.Sprintf("refs/heads/%s", defaultBranch)
 	}
 
 	baseRefObj, _, err := c.Git.GetRef(ctx, params.Owner, params.Repo, baseRef)
@@ -93,11 +93,9 @@ func (t *BranchCreateTool) createRemoteBranch(ctx context.Context, params *Branc
 	}
 	targetCommitSHA = baseRefObj.GetObject().GetSHA()
 
-	newRef := &github.Reference{
-		Ref: github.Ptr(fmt.Sprintf("refs/heads/%s", params.BranchName)),
-		Object: &github.GitObject{
-			SHA: github.Ptr(targetCommitSHA),
-		},
+	newRef := github.CreateRef{
+		Ref: fmt.Sprintf("refs/heads/%s", params.BranchName),
+		SHA: targetCommitSHA,
 	}
 
 	_, _, err = c.Git.CreateRef(ctx, params.Owner, params.Repo, newRef)
