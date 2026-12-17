@@ -10,15 +10,20 @@ const (
 	envtestK8sVersion  = "1.37.0"
 	golangciLintTag    = "v2.16.0"
 	govulncheckVersion = "v1.11.0"
+	// goImage is the patched toolchain image used by every Go gate. The Golang
+	// module derives golang:<go directive> by default, and
+	// operator-sdk-extra v3 forces that directive to go 1.27.0, whose standard
+	// library has known vulnerabilities. Pin a patched 1.27 image so lint,
+	// test and vulncheck all run against a current standard library.
+	goImage = "golang:1.27.5"
 )
 
-// golang returns the upstream Golang module with the repository source. The
-// module derives its base image from the go.mod language version
-// (golang:<version>), so go 1.27 uses the latest patched 1.27 toolchain.
+// golang returns the upstream Golang module with the repository source and the
+// pinned toolchain image.
 // Never call dag.Golang(...).Ci(): it runs gofumpt -w over the whole
 // repository.
 func (m *EinoExt) golang() *dagger.Golang {
-	return dag.Golang(m.Src)
+	return dag.Golang(m.Src, dagger.GolangOpts{Base: dag.Container().From(goImage)})
 }
 
 func (m *EinoExt) goContainer() *dagger.Container {
