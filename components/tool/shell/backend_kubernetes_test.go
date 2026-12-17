@@ -40,6 +40,7 @@ type fakeExecutor struct {
 	delay     time.Duration
 	active    int
 	maxActive int
+	hook      func(call int, options *corev1.PodExecOptions) (stdout, stderr []byte, err error)
 }
 
 // recordOptions captures the exec request built by the backend.
@@ -85,13 +86,24 @@ func (f *fakeExecutor) StreamWithContext(ctx context.Context, options remotecomm
 		}
 	}
 
-	if _, err := options.Stdout.Write(f.stdout); err != nil {
+	f.mu.Lock()
+	call := f.calls
+	hook := f.hook
+	execOptions := f.options
+	f.mu.Unlock()
+
+	stdout, stderr, streamErr := f.stdout, f.stderr, f.streamErr
+	if hook != nil {
+		stdout, stderr, streamErr = hook(call, execOptions)
+	}
+
+	if _, err := options.Stdout.Write(stdout); err != nil {
 		return err
 	}
-	if _, err := options.Stderr.Write(f.stderr); err != nil {
+	if _, err := options.Stderr.Write(stderr); err != nil {
 		return err
 	}
-	return f.streamErr
+	return streamErr
 }
 
 func (f *fakeExecutor) callCount() int {
@@ -482,4 +494,325 @@ func TestNewKubernetesBackendRequiresTarget(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "workspace root")
 	})
+}
+
+func TestValidateSidecarPodSecurity(t *testing.T) {
+	fsGroupZero := int64(0)
+	root := int64(0)
+	escalation := true
+	privileged := true
+	sharePID := true
+	automount := true
+
+	tests := []struct {
+		name   string
+		mutate func(*corev1.Pod)
+	}{
+		{
+			name:   "shared process namespace",
+			mutate: func(p *corev1.Pod) { p.Spec.ShareProcessNamespace = &sharePID },
+		},
+		{
+			name:   "automount token unset",
+			mutate: func(p *corev1.Pod) { p.Spec.AutomountServiceAccountToken = nil },
+		},
+		{
+			name:   "automount token enabled",
+			mutate: func(p *corev1.Pod) { p.Spec.AutomountServiceAccountToken = &automount },
+		},
+		{
+			name: "runAsNonRoot unset",
+			mutate: func(p *corev1.Pod) {
+				p.Spec.Containers[1].SecurityContext.RunAsNonRoot = nil
+			},
+		},
+		{
+			name: "runs as root",
+			mutate: func(p *corev1.Pod) {
+				p.Spec.Containers[1].SecurityContext.RunAsUser = &root
+			},
+		},
+		{
+			name: "privilege escalation allowed",
+			mutate: func(p *corev1.Pod) {
+				p.Spec.Containers[1].SecurityContext.AllowPrivilegeEscalation = &escalation
+			},
+		},
+		{
+			name: "privilege escalation unset",
+			mutate: func(p *corev1.Pod) {
+				p.Spec.Containers[1].SecurityContext.AllowPrivilegeEscalation = nil
+			},
+		},
+		{
+			name: "writable root filesystem",
+			mutate: func(p *corev1.Pod) {
+				writable := false
+				p.Spec.Containers[1].SecurityContext.ReadOnlyRootFilesystem = &writable
+			},
+		},
+		{
+			name: "privileged container",
+			mutate: func(p *corev1.Pod) {
+				p.Spec.Containers[1].SecurityContext.Privileged = &privileged
+			},
+		},
+		{
+			name: "capabilities missing",
+			mutate: func(p *corev1.Pod) {
+				p.Spec.Containers[1].SecurityContext.Capabilities = nil
+			},
+		},
+		{
+			name: "capabilities not dropped",
+			mutate: func(p *corev1.Pod) {
+				p.Spec.Containers[1].SecurityContext.Capabilities = &corev1.Capabilities{Drop: []corev1.Capability{"NET_RAW"}}
+			},
+		},
+		{
+			name: "capabilities added",
+			mutate: func(p *corev1.Pod) {
+				p.Spec.Containers[1].SecurityContext.Capabilities.Add = []corev1.Capability{"SYS_ADMIN"}
+			},
+		},
+		{
+			name: "seccomp missing",
+			mutate: func(p *corev1.Pod) {
+				p.Spec.Containers[1].SecurityContext.SeccompProfile = nil
+			},
+		},
+		{
+			name: "secret environment variable",
+			mutate: func(p *corev1.Pod) {
+				p.Spec.Containers[1].Env = []corev1.EnvVar{{
+					Name:      "TOKEN",
+					ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "agent-token"}, Key: "token"}},
+				}}
+			},
+		},
+		{
+			name: "secret envFrom",
+			mutate: func(p *corev1.Pod) {
+				p.Spec.Containers[1].EnvFrom = []corev1.EnvFromSource{{SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "agent-token"}}}}
+			},
+		},
+		{
+			name: "secret volume mounted",
+			mutate: func(p *corev1.Pod) {
+				p.Spec.Volumes = append(p.Spec.Volumes, corev1.Volume{
+					Name:         "agent-secret",
+					VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "agent-token"}},
+				})
+				p.Spec.Containers[1].VolumeMounts = append(p.Spec.Containers[1].VolumeMounts, corev1.VolumeMount{Name: "agent-secret", MountPath: "/var/run/secrets/agent"})
+			},
+		},
+		{
+			name: "projected service-account token mounted",
+			mutate: func(p *corev1.Pod) {
+				p.Spec.Volumes = append(p.Spec.Volumes, corev1.Volume{
+					Name: "kube-api-access",
+					VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{Sources: []corev1.VolumeProjection{{
+						ServiceAccountToken: &corev1.ServiceAccountTokenProjection{Path: "token"},
+					}}}},
+				})
+				p.Spec.Containers[1].VolumeMounts = append(p.Spec.Containers[1].VolumeMounts, corev1.VolumeMount{Name: "kube-api-access", MountPath: "/var/run/secrets/kubernetes.io/serviceaccount"})
+			},
+		},
+		{
+			name: "hostPath workspace",
+			mutate: func(p *corev1.Pod) {
+				p.Spec.Volumes[0].EmptyDir = nil
+				p.Spec.Volumes[0].HostPath = &corev1.HostPathVolumeSource{Path: "/var/run"}
+			},
+		},
+		{
+			name: "shell workspace mount missing",
+			mutate: func(p *corev1.Pod) {
+				p.Spec.Containers[1].VolumeMounts = nil
+			},
+		},
+		{
+			name: "agent workspace mount missing",
+			mutate: func(p *corev1.Pod) {
+				p.Spec.Containers[0].VolumeMounts = nil
+			},
+		},
+		{
+			name: "shell workspace read-only",
+			mutate: func(p *corev1.Pod) {
+				p.Spec.Containers[1].VolumeMounts[0].ReadOnly = true
+			},
+		},
+		{
+			name: "agent workspace read-only",
+			mutate: func(p *corev1.Pod) {
+				p.Spec.Containers[0].VolumeMounts[0].ReadOnly = true
+			},
+		},
+		{
+			name: "different volume names",
+			mutate: func(p *corev1.Pod) {
+				p.Spec.Volumes = append(p.Spec.Volumes, corev1.Volume{
+					Name:         "agent-workspace",
+					VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
+				})
+				p.Spec.Containers[0].VolumeMounts[0].Name = "agent-workspace"
+			},
+		},
+		{
+			name: "different subPath",
+			mutate: func(p *corev1.Pod) {
+				p.Spec.Containers[1].VolumeMounts[0].SubPath = "shell"
+			},
+		},
+		{
+			name: "mount propagation",
+			mutate: func(p *corev1.Pod) {
+				propagation := corev1.MountPropagationBidirectional
+				p.Spec.Containers[1].VolumeMounts[0].MountPropagation = &propagation
+			},
+		},
+		{
+			name: "fsGroup missing",
+			mutate: func(p *corev1.Pod) {
+				p.Spec.SecurityContext = nil
+			},
+		},
+		{
+			name: "fsGroup zero",
+			mutate: func(p *corev1.Pod) {
+				p.Spec.SecurityContext.FSGroup = &fsGroupZero
+			},
+		},
+		{
+			name: "agent container missing",
+			mutate: func(p *corev1.Pod) {
+				p.Spec.Containers = p.Spec.Containers[1:]
+			},
+		},
+		{
+			name: "shell securityContext missing",
+			mutate: func(p *corev1.Pod) {
+				p.Spec.Containers[1].SecurityContext = nil
+			},
+		},
+	}
+
+	cfg := &KubernetesConfig{Namespace: "ns", PodName: "agent", Container: "shell", AgentContainer: "agent"}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pod := securePod()
+			tt.mutate(pod)
+
+			_, err := validateSidecarPod(pod, cfg, "/workspace")
+			require.Error(t, err)
+			assert.ErrorIs(t, err, ErrSidecarSecurity)
+		})
+	}
+}
+
+func TestValidateSidecarPodAcceptsSecurePod(t *testing.T) {
+	cfg := &KubernetesConfig{Namespace: "ns", PodName: "agent", Container: "shell", AgentContainer: "agent"}
+
+	container, err := validateSidecarPod(securePod(), cfg, "/workspace")
+	require.NoError(t, err)
+	assert.Equal(t, "shell", container.Name)
+}
+
+func TestKubernetesBackendSecurityFailsBeforeExec(t *testing.T) {
+	pod := securePod()
+	pod.Spec.ShareProcessNamespace = ptr(true)
+
+	fixture := newKubernetesFixture(t, kubernetesConfig(nil), pod)
+
+	_, err := fixture.backend.Exec(context.Background(), execRequest{Command: []string{"ls"}})
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrSidecarSecurity)
+	assert.Zero(t, fixture.executor.callCount(), "an insecure Pod must never be executed in")
+}
+
+func TestKubernetesBackendCheckWritability(t *testing.T) {
+	t.Run("writable workspace", func(t *testing.T) {
+		fixture := newKubernetesFixture(t, kubernetesConfig(nil), securePod())
+		fixture.executor.hook = func(call int, options *corev1.PodExecOptions) ([]byte, []byte, error) {
+			switch call {
+			case 1:
+				assert.Equal(t, []string{"/usr/bin/test", "-w", "/workspace"}, options.Command, "the probe must not be wrapped or shell-quoted")
+				return nil, nil, nil
+			case 2:
+				assert.Equal(t, []string{"/bin/echo", "ok"}, options.Command)
+				return []byte("ok\n"), nil, nil
+			default:
+				t.Fatalf("unexpected exec call %d", call)
+				return nil, nil, nil
+			}
+		}
+
+		message, err := fixture.backend.Check(context.Background())
+		require.NoError(t, err)
+		assert.Contains(t, message, "writable")
+		assert.Equal(t, 2, fixture.executor.callCount())
+	})
+
+	t.Run("unwritable workspace", func(t *testing.T) {
+		fixture := newKubernetesFixture(t, kubernetesConfig(nil), securePod())
+		fixture.executor.hook = func(call int, _ *corev1.PodExecOptions) ([]byte, []byte, error) {
+			if call != 1 {
+				t.Fatalf("the echo probe must not run when writability fails")
+			}
+			return nil, []byte("touch: cannot touch '/workspace/x': Permission denied\n"), utilexec.CodeExitError{Err: errors.New("exit status 1"), Code: 1}
+		}
+
+		_, err := fixture.backend.Check(context.Background())
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrWorkspaceNotWritable)
+		assert.Contains(t, err.Error(), "/workspace")
+		assert.Contains(t, err.Error(), "fsGroup")
+		assert.NotContains(t, err.Error(), "Permission denied", "arbitrary stderr must not leak into the error")
+		assert.Equal(t, 1, fixture.executor.callCount())
+	})
+
+	t.Run("probe transport failure", func(t *testing.T) {
+		fixture := newKubernetesFixture(t, kubernetesConfig(nil), securePod())
+		fixture.executor.hook = func(int, *corev1.PodExecOptions) ([]byte, []byte, error) {
+			return nil, nil, errors.New("connection reset")
+		}
+
+		_, err := fixture.backend.Check(context.Background())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to probe workspace writability")
+		assert.NotErrorIs(t, err, ErrWorkspaceNotWritable, "a transport failure is not a permission failure")
+		assert.Equal(t, 1, fixture.executor.callCount(), "a failed probe must not be retried")
+	})
+
+	t.Run("insecure pod", func(t *testing.T) {
+		pod := securePod()
+		pod.Spec.SecurityContext.FSGroup = nil
+		fixture := newKubernetesFixture(t, kubernetesConfig(nil), pod)
+
+		_, err := fixture.backend.Check(context.Background())
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrSidecarSecurity)
+		assert.Zero(t, fixture.executor.callCount())
+	})
+}
+
+func TestKubernetesBackendRawExecOutputLimit(t *testing.T) {
+	cfg := kubernetesConfig(func(k *KubernetesConfig) { k.MaxCaptureBytes = 65536 })
+	fixture := newKubernetesFixture(t, cfg, securePod())
+	fixture.executor.stdout = []byte(strings.Repeat("a", 100000))
+
+	factory, _, _ := newFakeFactory(fixture.backend)
+	tool, err := newShellTool(context.Background(), fixture.cfg, factory)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = tool.Close() })
+
+	stdout, stderr, code, err := tool.RawExec(context.Background(), RawExecParams{Command: []string{"head"}})
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrOutputLimit)
+	assert.Len(t, stdout, 65536, "the captured prefix is still returned")
+	assert.Empty(t, stderr)
+	assert.Equal(t, -1, code, "a truncated pipeline result must not look successful")
+	assert.Contains(t, err.Error(), "MaxCaptureBytes")
 }

@@ -42,6 +42,21 @@ func (t *Tool) captureLimit() int {
 	return 0
 }
 
+// checkBackendOptions rejects per-call options the selected backend cannot
+// honor, before any backend work.
+func (t *Tool) checkBackendOptions(params *Params) error {
+	if !t.isKubernetes() {
+		return nil
+	}
+	if params.AllowLocalNetwork != nil {
+		return errors.Append(
+			ErrUnsupportedBackendOption,
+			errors.New("allowLocalNetwork cannot be honored by the Kubernetes sidecar backend; configure egress on the Pod network instead"),
+		)
+	}
+	return nil
+}
+
 // resolveWorkspacePath resolves the host directory mounted at /workspace. When
 // owner/repo are set it uses the session workspace layout's repo path. With a
 // configured Workspace and no owner/repo it mounts only the current session
@@ -199,6 +214,10 @@ func (t *Tool) Invoke(ctx context.Context, params *Params) (string, error) {
 		return t.dryRunPreview(params), nil
 	}
 
+	if err := t.checkBackendOptions(params); err != nil {
+		return "", err
+	}
+
 	re, err := filter.Compile(params.FilterPattern)
 	if err != nil {
 		return "", err
@@ -214,7 +233,7 @@ func (t *Tool) Invoke(ctx context.Context, params *Params) (string, error) {
 		return "", err
 	}
 
-	return strings.Join(formatResult(result, re, t.cfg.MaxOutputLines, t.cfg.MaxOutputBytes, false), "\n"), nil
+	return strings.Join(formatResult(result, re, t.cfg.MaxOutputLines, t.cfg.MaxOutputBytes, t.isKubernetes()), "\n"), nil
 }
 
 // InvokeAsStream runs the shell command and returns a stream reader.
@@ -231,6 +250,10 @@ func (t *Tool) InvokeAsStream(ctx context.Context, params *Params) (*schema.Stre
 		return schema.StreamReaderFromArray([]string{t.dryRunPreview(params)}), nil
 	}
 
+	if err := t.checkBackendOptions(params); err != nil {
+		return nil, err
+	}
+
 	re, err := filter.Compile(params.FilterPattern)
 	if err != nil {
 		return nil, err
@@ -246,7 +269,7 @@ func (t *Tool) InvokeAsStream(ctx context.Context, params *Params) (*schema.Stre
 		return nil, err
 	}
 
-	return schema.StreamReaderFromArray(formatResult(result, re, t.cfg.MaxOutputLines, t.cfg.MaxOutputBytes, false)), nil
+	return schema.StreamReaderFromArray(formatResult(result, re, t.cfg.MaxOutputLines, t.cfg.MaxOutputBytes, t.isKubernetes())), nil
 }
 
 // RawExec runs a command in the sandbox and returns its raw stdout, stderr and
@@ -273,7 +296,21 @@ func (t *Tool) RawExec(ctx context.Context, params RawExecParams) (stdout, stder
 	}
 
 	result, err := t.runInWorkspace(ctx, params.Owner, params.Repo, params.Profile, params.Command, params.Stdin, timeout, params.PersistChanges)
-	return string(result.Stdout), string(result.Stderr), result.ExitCode, err
+	if err != nil {
+		return string(result.Stdout), string(result.Stderr), result.ExitCode, err
+	}
+
+	// A trusted pipeline must never receive silently truncated output.
+	if result.StdoutTruncated || result.StderrTruncated {
+		return string(result.Stdout), string(result.Stderr), -1, errors.Append(
+			ErrOutputLimit,
+			errors.Errorf(
+				"captured %d of %d stdout bytes and %d of %d stderr bytes: raise Config.Kubernetes.MaxCaptureBytes (maximum 10485760) or reduce the command output",
+				len(result.Stdout), result.StdoutTotal, len(result.Stderr), result.StderrTotal,
+			),
+		)
+	}
+	return string(result.Stdout), string(result.Stderr), result.ExitCode, nil
 }
 
 // validateCommand rejects an empty argv and an empty executable name. Later
@@ -314,6 +351,21 @@ func (t *Tool) runInWorkspace(
 		return execResult{ExitCode: -1}, err
 	}
 
+	kubernetes := t.isKubernetes()
+	if kubernetes {
+		if profileName != "" {
+			return execResult{ExitCode: -1}, errors.Append(
+				ErrUnsupportedBackendOption,
+				errors.New("the Kubernetes sidecar runs a fixed image; remove the profile parameter"),
+			)
+		}
+		if persist {
+			return execResult{ExitCode: -1}, errors.Append(
+				ErrUnsupportedBackendOption,
+				errors.New("persistChanges is a Dagger export feature; the Kubernetes sidecar writes to the shared workspace volume directly"),
+			)
+		}
+	}
 	if persist && t.cfg.Workspace != nil && owner == "" {
 		// General shared-session export is unsupported: the Dagger export writes
 		// 0755 directories and 0644 files, bypassing the store's permissions and
@@ -324,11 +376,14 @@ func (t *Tool) runInWorkspace(
 	execCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	resolvedProfile, baseImage, err := t.resolveProfile(ctx, profileName, workspacePath)
-	if err != nil {
-		return execResult{ExitCode: -1}, err
+	key := t.sessions.key(ctx, "", "", owner, repo)
+	if !kubernetes {
+		resolvedProfile, baseImage, profileErr := t.resolveProfile(ctx, profileName, workspacePath)
+		if profileErr != nil {
+			return execResult{ExitCode: -1}, profileErr
+		}
+		key = t.sessions.key(ctx, resolvedProfile, baseImage, owner, repo)
 	}
-	key := t.sessions.key(ctx, resolvedProfile, baseImage, owner, repo)
 
 	if err := t.prepareWorkspace(execCtx, key, workspacePath, owner, repo); err != nil {
 		return execResult{ExitCode: -1}, err

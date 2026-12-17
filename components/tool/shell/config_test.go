@@ -33,11 +33,11 @@ func TestResolveBackend(t *testing.T) {
 
 func TestNormalizeConfigDefaults(t *testing.T) {
 	t.Run("nil config applies the defaults", func(t *testing.T) {
-		cfg, err := normalizeConfig(nil)
+		_, err := normalizeConfig(nil)
 		require.Error(t, err, "a nil config has no workdir and must fail closed")
 		assert.Contains(t, err.Error(), "workdir or workspace")
 
-		cfg, err = normalizeConfig(&Config{Workdir: "/srv/project"})
+		cfg, err := normalizeConfig(&Config{Workdir: "/srv/project"})
 		require.NoError(t, err)
 		assert.Equal(t, DefaultBackend, cfg.Backend)
 		assert.Equal(t, defaultExecTimeout, cfg.DefaultTimeout)

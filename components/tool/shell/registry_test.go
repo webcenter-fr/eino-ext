@@ -51,15 +51,6 @@ func (f *fakeBackend) callCount() int {
 	return len(f.execs)
 }
 
-func (f *fakeBackend) lastRequest() execRequest {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if len(f.execs) == 0 {
-		return execRequest{}
-	}
-	return f.execs[len(f.execs)-1]
-}
-
 // newFakeFactory returns a backend factory that records the config it receives.
 func newFakeFactory(b backend) (factory backendFactory, seen func() *Config, calls func() int) {
 	var (

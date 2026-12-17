@@ -20,6 +20,12 @@ var (
 	// ErrSidecarNotReady is returned when the configured sidecar Pod or
 	// container cannot accept an exec yet.
 	ErrSidecarNotReady = errors.Sentinel("shell sidecar is not ready")
+	// ErrSidecarSecurity is returned when the target Pod violates the sidecar
+	// security contract (hardening, secrets, mounts, or fsGroup).
+	ErrSidecarSecurity = errors.Sentinel("shell sidecar violates its security contract")
+	// ErrWorkspaceNotWritable is returned when the sidecar cannot write to the
+	// shared workspace, which is a deployment error rather than a command error.
+	ErrWorkspaceNotWritable = errors.Sentinel("shell workspace is not writable")
 )
 
 // backend is the execution environment behind shell_exec. It is deliberately

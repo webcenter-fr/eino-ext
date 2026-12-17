@@ -2,6 +2,7 @@ package shell
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/url"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	//nolint:staticcheck // k8s.io/streaming/pkg/httpstream is not a direct dependency; adding it would require a go.mod change.
 	"k8s.io/apimachinery/pkg/util/httpstream"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
@@ -223,67 +225,274 @@ func (b *kubernetesBackend) podForExec(ctx context.Context) (*corev1.Pod, error)
 		return nil, errors.Wrapf(err, "failed to get shell sidecar Pod %s/%s", b.cfg.Namespace, b.cfg.PodName)
 	}
 
-	if err := b.checkReady(pod); err != nil {
+	if _, err := validateSidecarPod(pod, b.cfg, b.workspaceRoot); err != nil {
 		return nil, err
 	}
 	return pod, nil
 }
 
-// checkReady reports whether the Pod and its shell container can accept an exec.
-func (b *kubernetesBackend) checkReady(pod *corev1.Pod) error {
+// validateSidecarPod enforces the sidecar trust contract: the Pod must be
+// running with a ready shell container, the shell must be hardened, the two
+// named containers must share one writable volume at the same absolute path,
+// and the shell must not see agent secrets or the Kubernetes token.
+//
+// These are structural checks only; the no-side-effect writability probe runs in
+// Check so a normal command pays for one API GET, not two execs.
+func validateSidecarPod(pod *corev1.Pod, cfg *KubernetesConfig, workspaceRoot string) (*corev1.Container, error) {
 	if pod.DeletionTimestamp != nil {
-		return errors.Append(ErrSidecarNotReady, errors.Errorf("shell sidecar Pod %s/%s is being deleted", b.cfg.Namespace, b.cfg.PodName))
+		return nil, errors.Append(ErrSidecarNotReady, errors.Errorf("shell sidecar Pod %s/%s is being deleted", cfg.Namespace, cfg.PodName))
 	}
 	if pod.Status.Phase != corev1.PodRunning {
-		return errors.Append(ErrSidecarNotReady, errors.Errorf("shell sidecar Pod %s/%s is in phase %q, want Running", b.cfg.Namespace, b.cfg.PodName, pod.Status.Phase))
+		return nil, errors.Append(ErrSidecarNotReady, errors.Errorf("shell sidecar Pod %s/%s is in phase %q, want Running", cfg.Namespace, cfg.PodName, pod.Status.Phase))
 	}
 
-	found := false
-	for _, container := range pod.Spec.Containers {
-		if container.Name == b.cfg.Container {
-			found = true
-			break
-		}
+	if pod.Spec.ShareProcessNamespace != nil && *pod.Spec.ShareProcessNamespace {
+		return nil, errors.Append(ErrSidecarSecurity, errors.Errorf("Pod %s/%s sets shareProcessNamespace=true; the shell sidecar would see the agent environment", cfg.Namespace, cfg.PodName))
 	}
-	if !found {
-		return errors.Append(ErrSidecarNotReady, errors.Errorf("shell sidecar Pod %s/%s has no container named %q", b.cfg.Namespace, b.cfg.PodName, b.cfg.Container))
+	if pod.Spec.AutomountServiceAccountToken == nil || *pod.Spec.AutomountServiceAccountToken {
+		return nil, errors.Append(ErrSidecarSecurity, errors.Errorf("Pod %s/%s must set automountServiceAccountToken: false and mount a projected token only into the agent container", cfg.Namespace, cfg.PodName))
+	}
+
+	shell := findContainer(pod.Spec.Containers, cfg.Container)
+	if shell == nil {
+		return nil, errors.Append(ErrSidecarNotReady, errors.Errorf("shell sidecar Pod %s/%s has no container named %q", cfg.Namespace, cfg.PodName, cfg.Container))
+	}
+
+	agent := findContainer(pod.Spec.Containers, cfg.AgentContainer)
+	if cfg.AgentContainer == cfg.Container || agent == nil {
+		return nil, errors.Append(ErrSidecarSecurity, errors.Errorf("Pod %s/%s must run a distinct agent container named %q that shares the workspace volume", cfg.Namespace, cfg.PodName, cfg.AgentContainer))
+	}
+
+	if err := checkShellHardening(shell, pod.Spec.SecurityContext); err != nil {
+		return nil, err
+	}
+	if err := checkShellIsolation(pod, shell); err != nil {
+		return nil, err
+	}
+	if pod.Spec.SecurityContext == nil || pod.Spec.SecurityContext.FSGroup == nil || *pod.Spec.SecurityContext.FSGroup == 0 {
+		return nil, errors.Append(ErrSidecarSecurity, errors.Errorf("Pod %s/%s must set a non-zero securityContext.fsGroup so both containers can write %s", cfg.Namespace, cfg.PodName, workspaceRoot))
+	}
+	if err := checkSharedWorkspace(pod, shell, agent, workspaceRoot); err != nil {
+		return nil, err
 	}
 
 	for _, status := range pod.Status.ContainerStatuses {
-		if status.Name != b.cfg.Container {
+		if status.Name != cfg.Container {
 			continue
 		}
 		if !status.Ready {
-			return errors.Append(ErrSidecarNotReady, errors.Errorf("shell sidecar container %q of pod %s/%s is not ready", b.cfg.Container, b.cfg.Namespace, b.cfg.PodName))
+			return nil, errors.Append(ErrSidecarNotReady, errors.Errorf("shell sidecar container %q of pod %s/%s is not ready", cfg.Container, cfg.Namespace, cfg.PodName))
 		}
-		if state := status.State.Running; state == nil {
-			return errors.Append(ErrSidecarNotReady, errors.Errorf("shell sidecar container %q of pod %s/%s is not running", b.cfg.Container, b.cfg.Namespace, b.cfg.PodName))
+		if status.State.Running == nil {
+			return nil, errors.Append(ErrSidecarNotReady, errors.Errorf("shell sidecar container %q of pod %s/%s is not running", cfg.Container, cfg.Namespace, cfg.PodName))
 		}
-		return nil
+		return shell, nil
 	}
 
-	return errors.Append(ErrSidecarNotReady, errors.Errorf("shell sidecar container %q of pod %s/%s has no status yet", b.cfg.Container, b.cfg.Namespace, b.cfg.PodName))
+	return nil, errors.Append(ErrSidecarNotReady, errors.Errorf("shell sidecar container %q of pod %s/%s has no status yet", cfg.Container, cfg.Namespace, cfg.PodName))
 }
 
-// Check probes the sidecar with a trivial exec.
+// checkShellHardening enforces the Kubernetes Restricted-profile requirements on
+// the shell container.
+func checkShellHardening(shell *corev1.Container, podSecurity *corev1.PodSecurityContext) error {
+	sc := shell.SecurityContext
+	if sc == nil {
+		return errors.Append(ErrSidecarSecurity, errors.Errorf("shell container %q must define a securityContext", shell.Name))
+	}
+	if sc.RunAsNonRoot == nil || !*sc.RunAsNonRoot {
+		return errors.Append(ErrSidecarSecurity, errors.Errorf("shell container %q must set runAsNonRoot: true", shell.Name))
+	}
+	if sc.RunAsUser != nil && *sc.RunAsUser == 0 {
+		return errors.Append(ErrSidecarSecurity, errors.Errorf("shell container %q must not run as UID 0", shell.Name))
+	}
+	if sc.AllowPrivilegeEscalation == nil || *sc.AllowPrivilegeEscalation {
+		return errors.Append(ErrSidecarSecurity, errors.Errorf("shell container %q must set allowPrivilegeEscalation: false", shell.Name))
+	}
+	if sc.ReadOnlyRootFilesystem == nil || !*sc.ReadOnlyRootFilesystem {
+		return errors.Append(ErrSidecarSecurity, errors.Errorf("shell container %q must set readOnlyRootFilesystem: true and use volumes for writable paths", shell.Name))
+	}
+	if sc.Privileged != nil && *sc.Privileged {
+		return errors.Append(ErrSidecarSecurity, errors.Errorf("shell container %q must not be privileged", shell.Name))
+	}
+	if sc.Capabilities == nil || !dropsAllCapabilities(sc.Capabilities.Drop) {
+		return errors.Append(ErrSidecarSecurity, errors.Errorf("shell container %q must drop ALL capabilities", shell.Name))
+	}
+	if len(sc.Capabilities.Add) > 0 {
+		return errors.Append(ErrSidecarSecurity, errors.Errorf("shell container %q must not add capabilities", shell.Name))
+	}
+	if !hasSeccompProfile(sc.SeccompProfile, podSecurity) {
+		return errors.Append(ErrSidecarSecurity, errors.Errorf("shell container %q must set seccompProfile.type to RuntimeDefault or Localhost", shell.Name))
+	}
+	return nil
+}
+
+// checkShellIsolation rejects agent secret material on the shell container.
+func checkShellIsolation(pod *corev1.Pod, shell *corev1.Container) error {
+	for _, env := range shell.Env {
+		if env.ValueFrom != nil && env.ValueFrom.SecretKeyRef != nil {
+			return errors.Append(ErrSidecarSecurity, errors.Errorf("shell container %q must not read Secret %q through an environment variable", shell.Name, env.ValueFrom.SecretKeyRef.Name))
+		}
+	}
+	for _, envFrom := range shell.EnvFrom {
+		if envFrom.SecretRef != nil {
+			return errors.Append(ErrSidecarSecurity, errors.Errorf("shell container %q must not import Secret %q with envFrom", shell.Name, envFrom.SecretRef.Name))
+		}
+	}
+
+	for _, mount := range shell.VolumeMounts {
+		volume := findVolume(pod.Spec.Volumes, mount.Name)
+		if volume == nil {
+			return errors.Append(ErrSidecarSecurity, errors.Errorf("shell container %q mounts undefined volume %q", shell.Name, mount.Name))
+		}
+		switch {
+		case volume.Secret != nil:
+			return errors.Append(ErrSidecarSecurity, errors.Errorf("shell container %q must not mount Secret volume %q", shell.Name, volume.Name))
+		case volume.HostPath != nil:
+			return errors.Append(ErrSidecarSecurity, errors.Errorf("shell container %q must not mount hostPath volume %q", shell.Name, volume.Name))
+		case volume.Projected != nil && projectsServiceAccountToken(volume.Projected):
+			return errors.Append(ErrSidecarSecurity, errors.Errorf("shell container %q must not mount the projected service-account token volume %q; mount it only into the agent container", shell.Name, volume.Name))
+		}
+	}
+	return nil
+}
+
+// checkSharedWorkspace enforces the same-volume/same-path mount contract that
+// makes the workspace visible to both containers.
+func checkSharedWorkspace(pod *corev1.Pod, shell, agent *corev1.Container, workspaceRoot string) error {
+	shellMount := findMountAt(shell, workspaceRoot)
+	agentMount := findMountAt(agent, workspaceRoot)
+
+	if shellMount == nil {
+		return errors.Append(ErrSidecarSecurity, errors.Errorf("shell container %q must mount the shared workspace at %s", shell.Name, workspaceRoot))
+	}
+	if agentMount == nil {
+		return errors.Append(ErrSidecarSecurity, errors.Errorf("agent container %q must mount the shared workspace at %s", agent.Name, workspaceRoot))
+	}
+	if shellMount.Name != agentMount.Name {
+		return errors.Append(ErrSidecarSecurity, errors.Errorf("agent and shell containers must mount the same volume at %s, got %q and %q", workspaceRoot, agentMount.Name, shellMount.Name))
+	}
+	if effectiveSubPath(shellMount) != effectiveSubPath(agentMount) {
+		return errors.Append(ErrSidecarSecurity, errors.Errorf("agent and shell containers must use the same subPath for %s", workspaceRoot))
+	}
+	if shellMount.ReadOnly {
+		return errors.Append(ErrSidecarSecurity, errors.Errorf("shell container %q must mount %s read-write", shell.Name, workspaceRoot))
+	}
+	if agentMount.ReadOnly {
+		return errors.Append(ErrSidecarSecurity, errors.Errorf("agent container %q must mount %s read-write", agent.Name, workspaceRoot))
+	}
+	for _, mount := range []corev1.VolumeMount{*shellMount, *agentMount} {
+		if mount.MountPropagation != nil && *mount.MountPropagation != corev1.MountPropagationNone {
+			return errors.Append(ErrSidecarSecurity, errors.Errorf("volume %q must not use mount propagation", mount.Name))
+		}
+	}
+
+	volume := findVolume(pod.Spec.Volumes, shellMount.Name)
+	if volume == nil {
+		return errors.Append(ErrSidecarSecurity, errors.Errorf("shell container mounts undefined volume %q", shellMount.Name))
+	}
+	if volume.EmptyDir == nil && volume.PersistentVolumeClaim == nil {
+		return errors.Append(ErrSidecarSecurity, errors.Errorf("workspace volume %q must be an emptyDir or a PersistentVolumeClaim", volume.Name))
+	}
+	return nil
+}
+
+func findContainer(containers []corev1.Container, name string) *corev1.Container {
+	for i := range containers {
+		if containers[i].Name == name {
+			return &containers[i]
+		}
+	}
+	return nil
+}
+
+func findVolume(volumes []corev1.Volume, name string) *corev1.Volume {
+	for i := range volumes {
+		if volumes[i].Name == name {
+			return &volumes[i]
+		}
+	}
+	return nil
+}
+
+func findMountAt(container *corev1.Container, path string) *corev1.VolumeMount {
+	clean := filepath.Clean(path)
+	for i := range container.VolumeMounts {
+		if filepath.Clean(container.VolumeMounts[i].MountPath) == clean {
+			return &container.VolumeMounts[i]
+		}
+	}
+	return nil
+}
+
+func effectiveSubPath(mount *corev1.VolumeMount) string {
+	return mount.SubPath + "|" + mount.SubPathExpr
+}
+
+func dropsAllCapabilities(drop []corev1.Capability) bool {
+	for _, capability := range drop {
+		if string(capability) == "ALL" {
+			return true
+		}
+	}
+	return false
+}
+
+func hasSeccompProfile(container *corev1.SeccompProfile, podSecurity *corev1.PodSecurityContext) bool {
+	profile := container
+	if profile == nil && podSecurity != nil {
+		profile = podSecurity.SeccompProfile
+	}
+	if profile == nil {
+		return false
+	}
+	return profile.Type == corev1.SeccompProfileTypeRuntimeDefault || profile.Type == corev1.SeccompProfileTypeLocalhost
+}
+
+func projectsServiceAccountToken(projected *corev1.ProjectedVolumeSource) bool {
+	for _, source := range projected.Sources {
+		if source.ServiceAccountToken != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// Check probes the target in a bounded, ordered sequence: structural
+// validation, a no-side-effect writability probe, then a trivial exec.
 func (b *kubernetesBackend) Check(ctx context.Context) (string, error) {
-	result, err := b.run(ctx, []string{"/bin/echo", "ok"}, "", 0)
+	if _, err := b.podForExec(ctx); err != nil {
+		return "", err
+	}
+
+	probe, err := b.run(ctx, []string{"/usr/bin/test", "-w", b.workspaceRoot}, "", 4096)
+	if err != nil {
+		return "", errors.Wrapf(err, "failed to probe workspace writability at %s", b.workspaceRoot)
+	}
+	if probe.ExitCode != 0 {
+		return "", errors.Append(
+			ErrWorkspaceNotWritable,
+			errors.Errorf(
+				"workspace %s is not writable by the shell sidecar (test -w exited with status %d): set a non-zero Pod securityContext.fsGroup, fix the volume ownership or mode, and mount the same volume read-write at that exact path in both containers",
+				b.workspaceRoot, probe.ExitCode,
+			),
+		)
+	}
+
+	echo, err := b.run(ctx, []string{"/bin/echo", "ok"}, "", 4096)
 	if err != nil {
 		return "", err
 	}
-	if result.ExitCode != 0 {
-		return "", errors.Append(
-			ErrSidecarNotReady,
-			errors.Errorf("the shell sidecar exited with status %d for the probe command", result.ExitCode),
-		)
+	if echo.ExitCode != 0 {
+		return "", errors.Append(ErrSidecarNotReady, errors.Errorf("the shell sidecar exited with status %d for the probe command", echo.ExitCode))
 	}
-	if strings.TrimSpace(string(result.Stdout)) != "ok" {
-		return "", errors.Append(
-			ErrSidecarNotReady,
-			errors.New("the shell sidecar did not return the expected probe output"),
-		)
+	if strings.TrimSpace(string(echo.Stdout)) != "ok" {
+		return "", errors.Append(ErrSidecarNotReady, errors.New("the shell sidecar did not return the expected probe output"))
 	}
-	return "Kubernetes sidecar reachable: pods/exec succeeded in the configured container", nil
+
+	return fmt.Sprintf(
+		"Kubernetes sidecar reachable: pods/exec succeeded in pod %s/%s container %q and %s is writable",
+		b.cfg.Namespace, b.cfg.PodName, b.cfg.Container, b.workspaceRoot,
+	), nil
 }
 
 // Close releases backend resources. Executors and streams are per call, so there
