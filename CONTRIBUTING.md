@@ -125,7 +125,7 @@ When implementing OpenSearch-backed tools:
 
 ## Dagger
 
-- The module is pinned to Dagger `v0.21.10` and the
+- The module is pinned to Dagger `v0.21.12` and the
   `disaster37/dagger-library-go@2.0.20` dependencies to commit
   `e205189be6eba617e7bcc870db2e73a04171f38e`.
 - It runs the Go gates only (`lint`, `vet`, `build`, `test`, `vulncheck`,
