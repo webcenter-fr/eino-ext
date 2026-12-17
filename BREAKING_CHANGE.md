@@ -1,5 +1,35 @@
 # Breaking Changes
 
+## shell: Kubernetes sidecar is now the default backend
+
+An empty `shell.Config.Backend` previously selected Dagger and now selects the
+Kubernetes sidecar backend. Construction/execution fails closed when the
+Kubernetes target, in-cluster configuration, or security/mount/writability
+preflight is missing or invalid; there is no fallback to Dagger. In a correctly
+hardened Pod, `shell.Config{}` uses `/workspace` and the target environment
+variables by default.
+
+`BaseImage`, `Profiles`, `NetworkPolicy`, `CacheKey`, `RegistryAuth`, and
+`SessionIdleTTL` are Dagger-only and are rejected when the effective backend is
+Kubernetes, including the empty-backend default. Per-call `Profile`,
+`persistChanges`, and `allowLocalNetwork` are also rejected on Kubernetes.
+
+Preserve the previous behavior by opting into Dagger explicitly and keeping the
+host workdir:
+
+```go
+cfg := &shell.Config{
+    Backend: shell.BackendDagger,
+    Workdir: "/path/to/project",
+}
+```
+
+`profilesupervisor` pins Dagger internally in both construction and health
+checks, so its per-profile image behavior is preserved. `pipe` forwards its
+host's shell config; existing Dagger pipeline configurations must make the same
+explicit selection. Kubernetes RawExec capture is controlled by
+`Config.Kubernetes.MaxCaptureBytes`.
+
 ## workspace: session-scoped shared store, new file tools, shell session mount
 
 New APIs (`workspace.Store`, `workspace.NewOffloadMiddleware`,
