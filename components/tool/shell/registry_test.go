@@ -101,7 +101,7 @@ func TestNewShellTool_FactoryErrorDoesNotFallBack(t *testing.T) {
 		return nil, nil, assert.AnError
 	}
 
-	_, err := newShellTool(context.Background(), &Config{Workdir: t.TempDir()}, factory)
+	_, err := newShellTool(context.Background(), &Config{Backend: BackendDagger, Workdir: t.TempDir()}, factory)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, assert.AnError)
 }
@@ -124,7 +124,7 @@ func TestInvokeAndStreamThroughBackend(t *testing.T) {
 	}}
 	factory, _, _ := newFakeFactory(backend)
 
-	tool, err := newShellTool(context.Background(), &Config{Workdir: t.TempDir()}, factory)
+	tool, err := newShellTool(context.Background(), &Config{Backend: BackendDagger, Workdir: t.TempDir()}, factory)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = tool.Close() })
 
@@ -160,6 +160,7 @@ func TestInvokeAppliesConfiguredOutputLimits(t *testing.T) {
 	factory, _, _ := newFakeFactory(backend)
 
 	tool, err := newShellTool(context.Background(), &Config{
+		Backend:        BackendDagger,
 		Workdir:        t.TempDir(),
 		MaxOutputLines: 10,
 	}, factory)
@@ -175,7 +176,7 @@ func TestInvokeRejectsBeforeBackend(t *testing.T) {
 	backend := &fakeBackend{}
 	factory, _, _ := newFakeFactory(backend)
 
-	tool, err := newShellTool(context.Background(), &Config{Workdir: t.TempDir()}, factory)
+	tool, err := newShellTool(context.Background(), &Config{Backend: BackendDagger, Workdir: t.TempDir()}, factory)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = tool.Close() })
 
@@ -204,7 +205,7 @@ func TestDryRunMakesNoBackendCall(t *testing.T) {
 	backend := &fakeBackend{}
 	factory, _, _ := newFakeFactory(backend)
 
-	tool, err := newShellTool(context.Background(), &Config{Workdir: t.TempDir()}, factory)
+	tool, err := newShellTool(context.Background(), &Config{Backend: BackendDagger, Workdir: t.TempDir()}, factory)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = tool.Close() })
 
@@ -217,7 +218,7 @@ func TestDryRunMakesNoBackendCall(t *testing.T) {
 func TestNewAllToolsWithSafety(t *testing.T) {
 	factory, _, _ := newFakeFactory(&fakeBackend{})
 
-	tools, mw, err := newAllToolsWithSafety(context.Background(), &Config{Workdir: t.TempDir()}, nil, factory)
+	tools, mw, err := newAllToolsWithSafety(context.Background(), &Config{Backend: BackendDagger, Workdir: t.TempDir()}, nil, factory)
 	require.NoError(t, err)
 	require.Len(t, tools, 1)
 	require.NotNil(t, mw)
@@ -268,7 +269,7 @@ func TestToolClose(t *testing.T) {
 		backend := &fakeBackend{closeErr: assert.AnError}
 		factory, _, _ := newFakeFactory(backend)
 
-		tool, err := newShellTool(context.Background(), &Config{Workdir: t.TempDir()}, factory)
+		tool, err := newShellTool(context.Background(), &Config{Backend: BackendDagger, Workdir: t.TempDir()}, factory)
 		require.NoError(t, err)
 
 		assert.ErrorIs(t, tool.Close(), assert.AnError)
@@ -280,7 +281,7 @@ func TestToolClose(t *testing.T) {
 		backend := &fakeBackend{}
 		factory, _, _ := newFakeFactory(backend)
 
-		tool, err := newShellTool(context.Background(), &Config{Workdir: t.TempDir()}, factory)
+		tool, err := newShellTool(context.Background(), &Config{Backend: BackendDagger, Workdir: t.TempDir()}, factory)
 		require.NoError(t, err)
 		require.NoError(t, tool.Close())
 
@@ -291,4 +292,74 @@ func TestToolClose(t *testing.T) {
 		assert.ErrorIs(t, err, ErrToolClosed)
 		assert.Zero(t, backend.callCount())
 	})
+}
+
+func TestNewShellTool_DefaultBackendIsKubernetes(t *testing.T) {
+	setInClusterTarget(t)
+
+	backend := &fakeBackend{}
+	factory, seen, calls := newFakeFactory(backend)
+
+	tool, err := newShellTool(context.Background(), &Config{}, factory)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = tool.Close() })
+
+	assert.Equal(t, 1, calls())
+	require.NotNil(t, seen())
+	assert.Equal(t, BackendKubernetes, seen().Backend)
+	assert.Equal(t, defaultKubernetesWorkdir, seen().Workdir)
+	assert.Equal(t, defaultKubernetesMaxOutputBytes, seen().MaxOutputBytes)
+
+	info, err := tool.Info(context.Background())
+	require.NoError(t, err)
+	assert.Contains(t, info.Desc, "Kubernetes sidecar container")
+	assert.Contains(t, info.Desc, "read-only by design")
+}
+
+func TestNewShellTool_DaggerDescriptionIsBackendSpecific(t *testing.T) {
+	backend := &fakeBackend{}
+	factory, _, _ := newFakeFactory(backend)
+
+	tool, err := newShellTool(context.Background(), &Config{Backend: BackendDagger, Workdir: t.TempDir()}, factory)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = tool.Close() })
+
+	info, err := tool.Info(context.Background())
+	require.NoError(t, err)
+	assert.Contains(t, info.Desc, "Dagger container snapshots")
+	assert.NotContains(t, info.Desc, "Kubernetes sidecar container")
+}
+
+func TestNewShellTool_FailsClosedWithoutTarget(t *testing.T) {
+	t.Setenv("POD_NAMESPACE", "")
+	t.Setenv("POD_NAME", "")
+	t.Setenv("HOSTNAME", "")
+
+	backend := &fakeBackend{}
+	factory, _, calls := newFakeFactory(backend)
+
+	_, err := newShellTool(context.Background(), &Config{}, factory)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "BackendDagger")
+	assert.Zero(t, calls(), "no backend may be constructed without a target")
+}
+
+func TestNewShellToolsForProfiles_KubernetesSingleton(t *testing.T) {
+	setInClusterTarget(t)
+
+	workdir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(workdir, "go.mod"), []byte("module x"), 0o644))
+
+	factory, seen, calls := newFakeFactory(&fakeBackend{})
+
+	tools, err := newShellToolsForProfiles(context.Background(), &Config{Workdir: workdir}, factory)
+	require.NoError(t, err)
+	require.Contains(t, tools, "default")
+	assert.Len(t, tools, 1, "a fixed sidecar image has no per-profile variants")
+	assert.Equal(t, 1, calls())
+	assert.Equal(t, BackendKubernetes, seen().Backend)
+	assert.NotContains(t, tools, "golang", "profile detection must not run on Kubernetes")
+	for _, tool := range tools {
+		t.Cleanup(func() { _ = tool.Close() })
+	}
 }

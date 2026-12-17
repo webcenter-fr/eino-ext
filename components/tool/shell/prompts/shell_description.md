@@ -1,5 +1,5 @@
 ** General Purpose **
-It executes one command in an isolated sandbox and returns its output. The command is an argv array: it runs directly, without an implicit shell, so `|`, `>`, `&&`, `$VAR` and globs are NOT interpreted unless you run a shell explicitly (and many shell invocations are blocked by the command blocklist).
+It executes one command in an isolated sandbox and returns its output. The sandbox is a pre-deployed sidecar container of the agent Pod, so its tools and image are fixed by the platform. The command is an argv array: it runs directly, without an implicit shell, so `|`, `>`, `&&`, `$VAR` and globs are NOT interpreted unless you run a shell explicitly (and many shell invocations are blocked by the command blocklist).
 
 Prefer argv arrays and single-purpose tools: `jq` for JSON, `rg` (or `grep`) for relevant lines, `head`/`tail` for bounded output, `sed`/`awk` for text transformation. Filtering at the source keeps the output small and the answer precise.
 

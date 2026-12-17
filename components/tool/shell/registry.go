@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"regexp"
+	"strings"
 
 	"emperror.dev/errors"
 	"github.com/cloudwego/eino/components/tool"
@@ -70,6 +71,9 @@ func normalizeConfig(cfg *Config) (*Config, error) {
 		if err := validateKubernetesTarget(normalized); err != nil {
 			return nil, err
 		}
+		if err := rejectDaggerOnlyOptions(normalized); err != nil {
+			return nil, err
+		}
 	}
 
 	if normalized.Workdir == "" && normalized.Workspace == nil {
@@ -124,12 +128,58 @@ func applyKubernetesDefaults(cfg *Config) {
 	}
 }
 
+// rejectDaggerOnlyOptions fails with an actionable message when a Dagger-only
+// setting is present on the Kubernetes backend, instead of silently ignoring it.
+func rejectDaggerOnlyOptions(cfg *Config) error {
+	var offending []string
+	if cfg.BaseImage != "" {
+		offending = append(offending, "BaseImage")
+	}
+	if len(cfg.Profiles) > 0 {
+		offending = append(offending, "Profiles")
+	}
+	if cfg.NetworkPolicy != nil {
+		offending = append(offending, "NetworkPolicy")
+	}
+	if cfg.CacheKey != "" {
+		offending = append(offending, "CacheKey")
+	}
+	if len(cfg.RegistryAuth) > 0 {
+		offending = append(offending, "RegistryAuth")
+	}
+	if cfg.SessionIdleTTL != 0 {
+		offending = append(offending, "SessionIdleTTL")
+	}
+	if len(offending) == 0 {
+		return nil
+	}
+
+	return errors.Append(
+		ErrUnsupportedBackendOption,
+		errors.Errorf(
+			"%s cannot be used with the Kubernetes sidecar backend, which runs a fixed image owned by the platform: remove %s or select BackendDagger explicitly",
+			strings.Join(offending, ", "), pluralize("it", "them", len(offending)),
+		),
+	)
+}
+
+// pluralize picks a pronoun for a count.
+func pluralize(singular, plural string, count int) string {
+	if count == 1 {
+		return singular
+	}
+	return plural
+}
+
 // validateKubernetesTarget reports actionable errors for a missing or unsafe
 // Kubernetes target before any client is created.
 func validateKubernetesTarget(cfg *Config) error {
 	target := cfg.Kubernetes
 	if target == nil {
 		return errors.New("the Kubernetes shell backend requires Config.Kubernetes")
+	}
+	if target.AgentContainer == target.Container {
+		return errors.Errorf("Config.Kubernetes.AgentContainer (%q) must differ from Container: the agent and the shell sidecar are separate containers sharing the workspace volume", target.AgentContainer)
 	}
 	if target.Namespace == "" || target.PodName == "" {
 		return errors.New("no Kubernetes sidecar target is configured: set Config.Kubernetes.Namespace and PodName, the POD_NAMESPACE and POD_NAME (or HOSTNAME) environment variables, or select BackendDagger explicitly with Workdir")

@@ -55,8 +55,10 @@ const (
 	// sidecar container through pods/exec.
 	BackendKubernetes Backend = "kubernetes"
 
-	// DefaultBackend is used when Config.Backend is empty.
-	DefaultBackend Backend = BackendDagger
+	// DefaultBackend is used when Config.Backend is empty. It is the
+	// Kubernetes sidecar: the tool fails closed off-cluster instead of silently
+	// selecting another backend, and Dagger is an explicit opt-in.
+	DefaultBackend Backend = BackendKubernetes
 )
 
 // Config holds configuration for shell tool instances and profiles.
@@ -72,7 +74,7 @@ type Config struct {
 	DefaultTimeout time.Duration                  `validate:"omitempty" jsonschema:"description=Default timeout for command execution"`
 	SessionIdleTTL time.Duration                  `validate:"omitempty,gte=0,excluded_if=Backend kubernetes" jsonschema:"description=Idle TTL for cached Dagger session containers (default 1h; Dagger only)"`
 
-	Backend        Backend           `json:"backend,omitempty" validate:"omitempty,oneof=dagger kubernetes" jsonschema:"description=Execution backend: dagger (default) or kubernetes"`
+	Backend        Backend           `json:"backend,omitempty" validate:"omitempty,oneof=dagger kubernetes" jsonschema:"description=Execution backend: kubernetes (default) or dagger (explicit opt-in)"`
 	Kubernetes     *KubernetesConfig `json:"kubernetes,omitempty" validate:"required_if=Backend kubernetes,excluded_if=Backend dagger" jsonschema:"description=Kubernetes sidecar target and execution limits; required for the Kubernetes backend and forbidden for Dagger"`
 	MaxOutputBytes int               `json:"maxOutputBytes,omitempty" validate:"omitempty,gte=1024,lte=10485760" jsonschema:"description=Maximum bytes per stream presented to the LLM; zero preserves unlimited output"`
 	MaxOutputLines int               `json:"maxOutputLines,omitempty" validate:"omitempty,gte=10,lte=10000" jsonschema:"description=Maximum lines per stream presented to the LLM; zero preserves unlimited output"`

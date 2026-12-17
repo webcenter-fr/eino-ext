@@ -15,8 +15,23 @@ import (
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/validate"
 )
 
+// shellToolFactory builds one profile shell tool. It is the private seam that
+// lets tests prove per-profile construction without a Dagger engine.
+type shellToolFactory func(ctx context.Context, cfg *shell.Config) (tool.BaseTool, error)
+
 // NewProfileSupervisor creates a new profile supervisor agent.
+//
+// The supervisor selects a Dagger base image per detected profile, so it pins
+// shell.BackendDagger on every sub-agent instead of following the shell
+// component's default backend.
 func NewProfileSupervisor(ctx context.Context, cfg *SupervisorConfig) (*adk.ChatModelAgent, error) {
+	return newProfileSupervisor(ctx, cfg, func(ctx context.Context, shellCfg *shell.Config) (tool.BaseTool, error) {
+		return shell.NewShellTool(ctx, shellCfg)
+	})
+}
+
+// newProfileSupervisor is the factory-aware constructor used by tests.
+func newProfileSupervisor(ctx context.Context, cfg *SupervisorConfig, factory shellToolFactory) (*adk.ChatModelAgent, error) {
 	if cfg == nil {
 		return nil, errors.New("supervisor config is nil")
 	}
@@ -49,12 +64,13 @@ func NewProfileSupervisor(ctx context.Context, cfg *SupervisorConfig) (*adk.Chat
 
 	for _, p := range profiles {
 		shellCfg := &shell.Config{
+			Backend:       shell.BackendDagger,
 			BaseImage:     p.BaseImage,
 			Workdir:       cfg.Workdir,
 			NetworkPolicy: cfg.NetworkPolicy,
 		}
 
-		shellTool, err := shell.NewShellTool(ctx, shellCfg)
+		shellTool, err := factory(ctx, shellCfg)
 		if err != nil {
 			return nil, errors.Wrapf(err, "failed to create shell tool for profile %q", p.Name)
 		}

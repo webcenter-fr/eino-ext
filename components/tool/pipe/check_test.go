@@ -27,12 +27,12 @@ func TestCheck_NilShell(t *testing.T) {
 }
 
 func TestCheck_WriteToolGate(t *testing.T) {
-	// With an empty shell.Config, shell.Check returns exactly one error result
-	// ("workdir is required") without touching Dagger, so the pipe results
-	// follow at fixed indexes.
+	// With an empty Dagger-backed shell.Config, shell.Check returns exactly one
+	// error result ("workdir or workspace is required") without touching
+	// Dagger, so the pipe results follow at fixed indexes.
 	t.Run("gated without authorizer reports limited", func(t *testing.T) {
 		results := Check(context.Background(), &Config{
-			Shell:          &shell.Config{},
+			Shell:          &shell.Config{Backend: shell.BackendDagger},
 			WriteToolNames: []string{"kubernetes_resource_delete"},
 		})
 		require.Len(t, results, 3)
@@ -44,7 +44,7 @@ func TestCheck_WriteToolGate(t *testing.T) {
 
 	t.Run("gated with authorizer is not limited", func(t *testing.T) {
 		results := Check(context.Background(), &Config{
-			Shell:               &shell.Config{},
+			Shell:               &shell.Config{Backend: shell.BackendDagger},
 			WriteToolNames:      []string{"kubernetes_resource_delete"},
 			ExecutionAuthorizer: &fakeAuthorizer{approve: map[string]bool{}},
 		})
@@ -54,11 +54,30 @@ func TestCheck_WriteToolGate(t *testing.T) {
 
 	t.Run("allowModelConfirmation is not limited", func(t *testing.T) {
 		results := Check(context.Background(), &Config{
-			Shell:                  &shell.Config{},
+			Shell:                  &shell.Config{Backend: shell.BackendDagger},
 			WriteToolNames:         []string{"kubernetes_resource_delete"},
 			AllowModelConfirmation: true,
 		})
 		require.Len(t, results, 2)
 		assert.Equal(t, checkup.StatusOK, results[1].Status)
 	})
+}
+
+// TestCheck_DefaultShellBackendIsKubernetes documents that pipe forwards its
+// host's shell config unchanged: an empty Backend now resolves to the
+// Kubernetes sidecar and fails closed without a target instead of using Dagger.
+func TestCheck_DefaultShellBackendIsKubernetes(t *testing.T) {
+	t.Setenv("POD_NAMESPACE", "")
+	t.Setenv("POD_NAME", "")
+	t.Setenv("HOSTNAME", "")
+
+	results := Check(context.Background(), &Config{Shell: &shell.Config{}})
+	require.NotEmpty(t, results)
+	assert.Equal(t, checkup.StatusError, results[0].Status)
+	assert.Contains(t, results[0].Error, "POD_NAMESPACE")
+	assert.Contains(t, results[0].Error, "BackendDagger")
+
+	for _, result := range results[1:] {
+		assert.NotEqual(t, checkup.StatusError, result.Status)
+	}
 }
