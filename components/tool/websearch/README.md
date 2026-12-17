@@ -14,7 +14,9 @@ conversion and SSRF protection.
 
 - **SearXNG backend** — `web_search` queries a SearXNG instance which aggregates
   results from Google, Bing, Brave, Wikipedia, and other engines. SearXNG provides
-  a clean JSON API with no tokens or rate limits.
+  a clean JSON API; the instance's own limiter is disabled in the recommended
+  setup, but upstream engines can still rate-limit (see
+  [Search engines](#search-engines)).
 - **Retry** — Retries on transient errors (429, 503) with exponential backoff up
   to `MaxRetry` attempts.
 - **SSRF protection** — The HTTP transport blocks connections to private IP
@@ -26,6 +28,9 @@ conversion and SSRF protection.
   `html-to-markdown`), plain text (tag stripping), or returns raw HTML.
 - **Body size limits** — Response bodies are capped at `MaxBodySize` (default
   5MB).
+- **Engine coverage** — Which search engines are queried is decided by the
+  SearXNG instance, not by this package. See [Search engines](#search-engines)
+  for enabling Google, `google cse`, API-key engines and proxies.
 
 ## Prerequisites
 
@@ -81,6 +86,17 @@ ui:
 # Disable Redis for single-instance setups. Enable for multi-worker deployments.
 redis:
   url: false
+
+# Enable the Google engines. SearXNG ships `google` disabled because the HTML
+# scraper is frequently blocked; `google cse` is enabled by default and
+# declared here explicitly. See "Search engines" below.
+engines:
+  - name: google
+    engine: google
+    disabled: false
+  - name: google cse
+    engine: google_cse
+    disabled: false
 ```
 
 **Key settings:**
@@ -91,6 +107,7 @@ redis:
 | `server.limiter` | `false` | Disables rate limiting so programmatic queries are not throttled |
 | `redis.url` | `false` | Single-instance mode; set to a Redis URL for multi-worker deployments |
 | `server.secret_key` | random hex | Required; generate with `openssl rand -hex 32` |
+| `engines` | `google`, `google cse` | Enables the Google HTML scraper (disabled upstream) and declares the Google CSE engine |
 
 **Start the instance:**
 
@@ -106,6 +123,106 @@ curl "http://localhost:8080/search?q=test&format=json"
 
 See [SearXNG docs](https://docs.searxng.org) for production hardening, scaling,
 and engine configuration.
+
+## Search engines
+
+`web_search` returns whatever the configured SearXNG instance aggregates.
+Engine selection, API keys and proxies are configured **on the SearXNG side**
+(in `settings.yml`), not in the Go `Config`.
+
+With `use_default_settings: true`, an `engines:` entry overrides the default
+engine with the same `name`; `disabled: false` enables an engine that SearXNG
+ships disabled (see the
+[settings documentation](https://docs.searxng.org/admin/settings/settings.html#use-default-settings)).
+
+### Google engines
+
+| SearXNG engine | `name` in `settings.yml` | Mechanism | API key | Default state |
+|---|---|---|---|---|
+| `google` | `google` | HTML scraping of `google.com/search` | No | disabled |
+| `google_news` | `google news` | HTML scraping | No | enabled |
+| `google_videos` | `google videos` | HTML scraping | No | enabled |
+| `google_scholar` | `google scholar` | HTML scraping | No | enabled |
+| `google_images` | `google images` | HTML scraping | No | disabled |
+| `google_cse` | `google cse` | Programmable Search Element JSONP endpoint | No | enabled |
+| `google_cse` (images) | `google cse images` | Same, image results | No | enabled |
+
+The `settings.yml` above enables `google` (disabled upstream) and declares
+`google cse` explicitly.
+
+**`google` (HTML scraping)**
+
+- No Google API key is involved: the engine scrapes the public search page.
+- Google frequently answers with a CAPTCHA or `429` when queries come from
+  datacenter IPs, which is why SearXNG ships the engine disabled. Route it
+  through a proxy (see [Proxies](#proxies)) or rely on the other engines.
+- Debug it with the `!go` bang in the SearXNG UI.
+
+**`google cse` (Programmable Search Element)**
+
+- Also keyless: SearXNG calls the CSE JSONP endpoint with a public `cx`
+  (`partner-pub-8993703457585266:4862972284`, blackle.com) and a CSE token
+  cached for one hour.
+- This is **not** the official Custom Search JSON API. The endpoint is
+  undocumented and can break without notice; results are capped at 5 pages of
+  20.
+- The `cx` and its quota are shared by every SearXNG instance, so heavy use is
+  rate-limited. Do not rely on it as the only Google source.
+- Debug it with the `!goc` bang.
+
+### API-key engines
+
+SearXNG also ships engines backed by official, keyed APIs. They are
+`inactive: true` by default: set `inactive: false` and provide `api_key` to use
+them.
+
+| Engine (`engine:`) | Provider | Notes |
+|---|---|---|
+| `braveapi` | [Brave Search API](https://api-dashboard.search.brave.com/documentation/pricing) | $5 per 1,000 requests, $5 of free monthly credits (≈1,000 requests) |
+| `kagi` | [Kagi](https://help.kagi.com/kagi/api/overview.html) | Paid plans only |
+| `exaapi` | [Exa](https://exa.ai/docs/reference/search) | AI-oriented semantic search, free credits |
+| `yandex_api` | [Yandex Search API](https://yandex.cloud/en/docs/search-api/) | Requires `api_key` and `folder_id` |
+| `jina` | [Jina](https://jina.ai/api-dashboard/) | Reader/search, free key without signup |
+| `core`, `astrophysics data system`, `springer nature` | Academic indexes | Free API keys |
+
+Example with the Brave Search API:
+
+```yaml
+engines:
+  - name: braveapi
+    engine: braveapi
+    api_key: "YOUR_BRAVE_SEARCH_API_KEY"
+    inactive: false
+```
+
+### Google and Bing official APIs
+
+SearXNG has **no engine for the Google Custom Search JSON API**. That API is
+also [closed to new customers](https://developers.google.com/custom-search/v1/overview),
+and existing customers must migrate before **January 1, 2027**. Pricing for
+existing customers: 100 queries/day free, then $5 per 1,000 queries, capped at
+10,000 queries/day. Google points to Vertex AI Search as the replacement.
+Using it would require writing and maintaining a custom SearXNG engine.
+
+Likewise, the Bing Web Search APIs were retired on August 11, 2025, so there is
+no keyed `bing_api` engine: the `bing` engine is an HTML scraper.
+
+### Proxies
+
+When the SearXNG host IP is blocked or rate-limited by an engine, route the
+outgoing requests through a proxy:
+
+```yaml
+outgoing:
+  proxies:
+    all://:
+      - http://proxy.example.com:8080
+```
+
+Per-engine overrides are also supported with a `proxies:` key on the engine
+entry, and `using_tor_proxy: true` routes all engines through Tor. These
+settings only affect SearXNG; `web_fetch` uses the Go process environment
+(`HTTP_PROXY` / `HTTPS_PROXY`).
 
 ## Configuration
 
