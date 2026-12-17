@@ -75,10 +75,12 @@ func SanitizePathSegment(s string, fallback string) string {
 }
 
 // SessionDirName returns a fixed-length, filesystem-safe directory segment for a
-// session id: the first 16 hex characters of its SHA-256 digest. Hashing (rather
-// than sanitising) guarantees distinct session ids never collide, unlike
-// SanitizePathSegment which drops control characters and separators (so
-// "ab\x1fc" and "a\x1fbc" would otherwise both sanitise to "abc").
+// session id: the first 16 hex characters of its SHA-256 digest. Hashing keeps
+// very different ids (including ones containing separators or control
+// characters) from collapsing onto one sanitised name, unlike
+// SanitizePathSegment which drops those characters (so "ab\x1fc" and "a\x1fbc"
+// would both sanitise to "abc"). The result is collision-resistant, not a
+// uniqueness proof, and is an identifier — never an authorization boundary.
 func SessionDirName(id string) string {
 	h := sha256.Sum256([]byte(id))
 	return hex.EncodeToString(h[:])[:16]

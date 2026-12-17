@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/webcenter-fr/eino-ext/libs/toolkit/profile"
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/workspace"
 )
 
@@ -139,10 +140,111 @@ func TestBaseWorkdir(t *testing.T) {
 	assert.Equal(t, "", (&Tool{cfg: &Config{}}).baseWorkdir())
 }
 
-func TestPrepareWorkspaceNoopWithoutOwnerRepo(t *testing.T) {
+func TestPrepareWorkspaceCreatesSharedSession(t *testing.T) {
+	root := t.TempDir()
+	layout := &workspace.Layout{Root: root, SessionKey: "session", FallbackSessionSegment: "default"}
 	tool := &Tool{
-		cfg:      &Config{Workspace: &workspace.Layout{Root: t.TempDir(), SessionKey: "session"}},
+		cfg:      &Config{Workspace: layout},
+		sessions: newSessionManager(nil, &Config{Workspace: layout}),
+	}
+
+	require.NoError(t, tool.prepareWorkspace(context.Background(), sessionKey{}, layout.SessionDirFor(""), "", ""))
+	dir, err := os.Stat(layout.SessionDirFor(""))
+	require.NoError(t, err, "the shared session directory is created on demand")
+	assert.True(t, dir.IsDir())
+
+	// An unwritable root fails and evicts the cached container.
+	key := sessionKey{profile: "golang"}
+	tool.sessions.sessions[key] = &session{lastUsed: time.Now()}
+	blocker := filepath.Join(root, "blocker")
+	require.NoError(t, os.WriteFile(blocker, []byte("x"), 0o644))
+	blocked := &Tool{
+		cfg:      &Config{Workspace: &workspace.Layout{Root: filepath.Join(blocker, "nested"), SessionKey: "session"}},
 		sessions: newSessionManager(nil, &Config{}),
 	}
-	require.NoError(t, tool.prepareWorkspace(context.Background(), sessionKey{}, filepath.Join(t.TempDir(), "missing"), "", ""))
+	blocked.sessions.sessions[key] = &session{lastUsed: time.Now()}
+	err = blocked.prepareWorkspace(context.Background(), key, "", "", "")
+	require.Error(t, err)
+	_, ok := blocked.sessions.sessions[key]
+	assert.False(t, ok, "a failed ensure must evict the cached container")
+}
+
+func TestResolveWorkspacePathSharedSession(t *testing.T) {
+	root := t.TempDir()
+	layout := &workspace.Layout{Root: root, SessionKey: "session", FallbackSessionSegment: "default"}
+	tool := &Tool{cfg: &Config{Workspace: layout}}
+
+	path, err := tool.resolveWorkspacePath(context.Background(), "", "")
+	require.NoError(t, err)
+	assert.Equal(t, layout.SessionDirFor(""), path)
+	assert.NotEqual(t, root, path, "the shared root must never be mounted")
+
+	alice := layout.SessionDirFor("alice")
+	bob := layout.SessionDirFor("bob")
+	assert.NotEqual(t, alice, bob)
+	assert.NotEqual(t, layout.Root, alice)
+
+	// Cache keys are isolated per session.
+	sm := newSessionManager(nil, &Config{Workspace: layout})
+	aliceKey := sm.keyForSession("alice", "golang", "golang:1.22", "", "")
+	bobKey := sm.keyForSession("bob", "golang", "golang:1.22", "", "")
+	assert.NotEqual(t, aliceKey, bobKey)
+}
+
+func TestProfileDetectionUsesResolvedPath(t *testing.T) {
+	goDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(goDir, "go.mod"), []byte("module x"), 0o644))
+	nodeDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(nodeDir, "package.json"), []byte("{}"), 0o644))
+
+	tool := &Tool{cfg: &Config{}, resolver: profile.NewResolver()}
+
+	goProfile, goImage, err := tool.resolveProfile(context.Background(), "", goDir)
+	require.NoError(t, err)
+	assert.Equal(t, "golang", goProfile)
+	assert.Equal(t, "golang:1.22", goImage)
+
+	nodeProfile, nodeImage, err := tool.resolveProfile(context.Background(), "", nodeDir)
+	require.NoError(t, err)
+	assert.Equal(t, "node", nodeProfile)
+	assert.Equal(t, "node:20", nodeImage)
+
+	fallbackProfile, fallbackImage, err := tool.resolveProfile(context.Background(), "", t.TempDir())
+	require.NoError(t, err)
+	assert.Equal(t, "default", fallbackProfile)
+	assert.Equal(t, "alpine:3.20", fallbackImage)
+}
+
+func TestPersistChangesFailsClosedInSharedSession(t *testing.T) {
+	layout := &workspace.Layout{Root: t.TempDir(), SessionKey: "session", FallbackSessionSegment: "default"}
+	newTool := func() *Tool {
+		return &Tool{
+			cfg:      &Config{Workspace: layout},
+			sessions: newSessionManager(nil, &Config{Workspace: layout}),
+			resolver: profile.NewResolver(),
+		}
+	}
+
+	invokeTool := newTool()
+	_, err := invokeTool.Invoke(context.Background(), &Params{Command: []string{"ls"}, PersistChanges: true})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "persistChanges")
+
+	rawTool := newTool()
+	_, _, _, err = rawTool.RawExec(context.Background(), RawExecParams{Command: []string{"ls"}, PersistChanges: true})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "persistChanges")
+
+	// GitHub owner/repo persistence is not blocked by the shared-session guard:
+	// it reaches the clone-missing check instead.
+	repoTool := newTool()
+	_, _, _, err = repoTool.RawExec(context.Background(), RawExecParams{
+		Command:        []string{"ls"},
+		Owner:          "owner",
+		Repo:           "repo",
+		PersistChanges: true,
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "github_repo_clone")
+	assert.NotContains(t, err.Error(), "persistChanges")
 }

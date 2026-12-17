@@ -172,12 +172,12 @@ func TestSessionDirRequireSessionFailsClosed(t *testing.T) {
 	}
 
 	// With RequireSession off, the empty session falls back to "session".
-	cfg.RequireSession = false
-	dir, err := SessionDir(context.Background(), cfg)
+	fallback := &Config{Workdir: cfg.Workdir}
+	dir, err := SessionDir(context.Background(), fallback)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if dir != testSessionDir(cfg.Workdir) {
-		t.Fatalf("SessionDir = %q, want %q", dir, testSessionDir(cfg.Workdir))
+	if dir != testSessionDir(fallback.Workdir) {
+		t.Fatalf("SessionDir = %q, want %q", dir, testSessionDir(fallback.Workdir))
 	}
 }

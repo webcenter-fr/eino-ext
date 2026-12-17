@@ -115,7 +115,7 @@ func (t *DeleteTool) Invoke(ctx context.Context, params *DeleteParams) (string, 
 
 // NewDeleteTool creates the file_delete tool against the given configuration.
 func NewDeleteTool(ctx context.Context, cfg *Config) (*DeleteTool, error) {
-	cfg, err := newConfig(cfg)
+	cfg, err := newConfig(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
