@@ -4,8 +4,8 @@ import (
 	"context"
 	"slices"
 
+	"cel.dev/cel-go/cel"
 	"emperror.dev/errors"
-	"github.com/google/cel-go/cel"
 	"google.golang.org/protobuf/types/known/structpb"
 )
 

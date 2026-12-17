@@ -3,6 +3,7 @@ module github.com/webcenter-fr/eino-ext
 go 1.27.0
 
 require (
+	cel.dev/cel-go v0.33.4
 	dagger.io/dagger v0.21.7
 	emperror.dev/errors v0.8.1
 	github.com/JohannesKaufmann/html-to-markdown/v2 v2.5.2
@@ -30,7 +31,6 @@ require (
 	github.com/go-playground/validator/v10 v10.30.3
 	github.com/go-resty/resty/v2 v2.17.2
 	github.com/goccy/go-json v0.10.6
-	github.com/google/cel-go v0.31.0
 	github.com/google/go-cmp v0.7.0
 	github.com/google/go-github/v71 v71.0.0
 	github.com/google/uuid v1.6.1-0.20241114170450-2d3c2a9cc518
