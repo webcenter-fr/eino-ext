@@ -63,7 +63,7 @@ func newKubernetesBackend(ctx context.Context, cfg *Config) (*kubernetesBackend,
 	} else {
 		inCluster, err := rest.InClusterConfig()
 		if err != nil {
-			return nil, errors.Wrap(err, errors.New("Kubernetes is the shell backend but no API configuration is available: provide Config.Kubernetes.RESTConfig, run with the in-cluster token/CA/namespace mounted, or select BackendDagger explicitly").Error())
+			return nil, errors.Wrap(err, "Kubernetes is the shell backend but no API configuration is available: provide Config.Kubernetes.RESTConfig, run with the in-cluster token/CA/namespace mounted, or select BackendDagger explicitly")
 		}
 		restConfig = inCluster
 	}

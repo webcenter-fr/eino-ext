@@ -317,7 +317,7 @@ func (t *Tool) RawExec(ctx context.Context, params RawExecParams) (stdout, stder
 // arguments may legitimately be empty strings.
 func validateCommand(command []string) error {
 	if len(command) == 0 {
-		return errors.New("raw exec requires a non-empty command")
+		return errors.New("a non-empty command is required")
 	}
 	if strings.TrimSpace(command[0]) == "" {
 		return errors.New("command[0] must be the executable name and cannot be empty")
@@ -376,8 +376,12 @@ func (t *Tool) runInWorkspace(
 	execCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	key := t.sessions.key(ctx, "", "", owner, repo)
-	if !kubernetes {
+	var key sessionKey
+	if kubernetes {
+		// The sidecar image is fixed, so the key only carries the workspace
+		// bookkeeping that prepareWorkspace needs.
+		key = t.sessions.key(ctx, "", "", owner, repo)
+	} else {
 		resolvedProfile, baseImage, profileErr := t.resolveProfile(ctx, profileName, workspacePath)
 		if profileErr != nil {
 			return execResult{ExitCode: -1}, profileErr

@@ -7,7 +7,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/webcenter-fr/eino-ext/libs/toolkit/dagger"
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/egress"
+	"github.com/webcenter-fr/eino-ext/libs/toolkit/profile"
 	toolkitsafety "github.com/webcenter-fr/eino-ext/libs/toolkit/safety"
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/workspace"
 )
@@ -102,8 +104,10 @@ func TestNormalizeConfigKubernetesRejectsDaggerOnlyFields(t *testing.T) {
 		cfg  *Config
 	}{
 		{name: "base image", cfg: &Config{BaseImage: "golang:1.22"}},
-		{name: "profiles", cfg: &Config{Profiles: nil, NetworkPolicy: &egress.Policy{}}},
+		{name: "profiles", cfg: &Config{Profiles: map[string]profile.Profile{"golang": {Name: "golang", BaseImage: "golang:1.22"}}}},
+		{name: "network policy", cfg: &Config{NetworkPolicy: &egress.Policy{}}},
 		{name: "cache key", cfg: &Config{CacheKey: "cache"}},
+		{name: "registry auth", cfg: &Config{RegistryAuth: map[string]dagger.RegistryAuth{"ghcr.io": {Username: "u", Password: "p"}}}},
 		{name: "session idle TTL", cfg: &Config{SessionIdleTTL: time.Hour}},
 	}
 
