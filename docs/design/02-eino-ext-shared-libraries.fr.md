@@ -965,11 +965,12 @@ exécuteur par appel, et aucune reprise automatique d'une commande.
 stderr sont drainés dans des buffers bornés (`MaxCaptureBytes`, 1 Mio par défaut)
 qui continuent de lire au-delà de la limite et enregistrent les totaux réels. Un
 statut de sortie non nul est une donnée : l'`utilexec.ExitError` de client-go
-devient `execResult.ExitCode` sans erreur Go. Le répertoire de travail vient d'un
-préfixe `/usr/bin/env --chdir=<workspace> --` (pas de `sh -c`, pas de `cd`, pas
-d'interpolation) après confinement du chemin sous la racine du workspace et rejet
-des composants symlink. Le modèle ne choisit jamais un namespace, un Pod, un
-conteneur, une image ou une identité.
+devient `execResult.ExitCode` sans erreur Go, et toute autre erreur de flux
+renvoie le code de sortie `-1` avec une erreur enveloppée. Le répertoire de
+travail vient d'un préfixe `/usr/bin/env --chdir=<workspace> --` (pas de
+`sh -c`, pas de `cd`, pas d'interpolation) après confinement du chemin sous
+la racine du workspace et rejet des composants symlink. Le modèle ne choisit
+jamais un namespace, un Pod, un conteneur, une image ou une identité.
 
 ```mermaid
 flowchart LR
@@ -1028,7 +1029,8 @@ d'exécution et pas en suppression, le conteneur shell est prêt,
 `shareProcessNamespace` est faux, `automountServiceAccountToken` est explicitement
 faux, le conteneur shell est non-root sans escalade de privilèges, avec rootfs en
 lecture seule, capacités `ALL` retirées, aucune capacité ajoutée, un profil
-seccomp, aucun `Secret` en env/envFrom/volume, aucun token de service-account
+seccomp, aucun `Secret` en env/envFrom/volume (y compris un Secret projeté dans
+un volume `projected`), aucun token de service-account
 projeté, aucun `hostPath`, le Pod a un `fsGroup` non nul, et les deux conteneurs
 montent le volume attendu au chemin attendu. Le processus shell ne reçoit aucun
 token Kubernetes ; le Role namespacé de l'agent n'accorde que `get` sur `pods` et

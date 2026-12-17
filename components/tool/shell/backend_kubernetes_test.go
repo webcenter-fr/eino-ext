@@ -257,6 +257,7 @@ func TestKubernetesBackendExecTransportError(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to exec")
 	assert.Equal(t, "before\n", string(result.Stdout))
+	assert.Equal(t, -1, result.ExitCode, "a transport failure must never look like a successful status")
 	assert.Equal(t, 1, fixture.executor.callCount(), "a transport error must never be retried")
 }
 
@@ -398,10 +399,11 @@ func TestKubernetesBackendContextCancellationDuringStream(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 	defer cancel()
 
-	_, err := fixture.backend.Exec(ctx, execRequest{Command: []string{"sleep"}})
+	result, err := fixture.backend.Exec(ctx, execRequest{Command: []string{"sleep"}})
 	require.Error(t, err)
 	assert.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.Contains(t, err.Error(), "did not complete")
+	assert.Equal(t, -1, result.ExitCode, "a cancelled exec must never look like a successful status")
 }
 
 func TestKubernetesBackendClose(t *testing.T) {
@@ -619,6 +621,18 @@ func TestValidateSidecarPodSecurity(t *testing.T) {
 			},
 		},
 		{
+			name: "secret projected into a volume mounted",
+			mutate: func(p *corev1.Pod) {
+				p.Spec.Volumes = append(p.Spec.Volumes, corev1.Volume{
+					Name: "projected-secrets",
+					VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{Sources: []corev1.VolumeProjection{{
+						Secret: &corev1.SecretProjection{LocalObjectReference: corev1.LocalObjectReference{Name: "agent-token"}},
+					}}}},
+				})
+				p.Spec.Containers[1].VolumeMounts = append(p.Spec.Containers[1].VolumeMounts, corev1.VolumeMount{Name: "projected-secrets", MountPath: "/var/run/secrets/agent"})
+			},
+		},
+		{
 			name: "hostPath workspace",
 			mutate: func(p *corev1.Pod) {
 				p.Spec.Volumes[0].EmptyDir = nil
@@ -741,7 +755,7 @@ func TestKubernetesBackendCheckWritability(t *testing.T) {
 				assert.Equal(t, []string{"/usr/bin/test", "-w", "/workspace"}, options.Command, "the probe must not be wrapped or shell-quoted")
 				return nil, nil, nil
 			case 2:
-				assert.Equal(t, []string{"/bin/echo", "ok"}, options.Command)
+				assert.Equal(t, []string{"/usr/bin/env", "--chdir=/workspace", "--", "/bin/echo", "ok"}, options.Command, "the echo probe must exercise the real workspace-cwd wrapper")
 				return []byte("ok\n"), nil, nil
 			default:
 				t.Fatalf("unexpected exec call %d", call)
@@ -753,6 +767,25 @@ func TestKubernetesBackendCheckWritability(t *testing.T) {
 		require.NoError(t, err)
 		assert.Contains(t, message, "writable")
 		assert.Equal(t, 2, fixture.executor.callCount())
+	})
+
+	t.Run("echo probe failure surfaces the sidecar error", func(t *testing.T) {
+		fixture := newKubernetesFixture(t, kubernetesConfig(nil), securePod())
+		fixture.executor.hook = func(call int, options *corev1.PodExecOptions) ([]byte, []byte, error) {
+			if call == 1 {
+				return nil, nil, nil
+			}
+			// A missing /usr/bin/env (or any broken cwd wrapper) must fail
+			// the health check with the command's status instead of a
+			// misleading success.
+			assert.Equal(t, []string{"/usr/bin/env", "--chdir=/workspace", "--", "/bin/echo", "ok"}, options.Command)
+			return nil, nil, utilexec.CodeExitError{Err: errors.New("exit status 127"), Code: 127}
+		}
+
+		_, err := fixture.backend.Check(context.Background())
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrSidecarNotReady)
+		assert.Contains(t, err.Error(), "127")
 	})
 
 	t.Run("unwritable workspace", func(t *testing.T) {

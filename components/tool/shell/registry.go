@@ -184,6 +184,20 @@ func validateKubernetesTarget(cfg *Config) error {
 	if target.Namespace == "" || target.PodName == "" {
 		return errors.New("no Kubernetes sidecar target is configured: set Config.Kubernetes.Namespace and PodName, the POD_NAMESPACE and POD_NAME (or HOSTNAME) environment variables, or select BackendDagger explicitly with Workdir")
 	}
+	// The pod name becomes a path segment of the pods/exec URL. client-go
+	// rejects path-unsafe names late, at request time; validating the DNS
+	// subdomain shape here turns that into an actionable construction error.
+	if !isDNSSubdomain(target.PodName) {
+		return errors.Errorf("Config.Kubernetes.PodName %q is not a valid pod name: use a DNS subdomain (lowercase alphanumeric segments of at most 63 characters separated by dots, at most 253 characters in total)", target.PodName)
+	}
+
+	// On Kubernetes there is exactly one shared mount root: the session
+	// directories resolved from Workspace.Root must stay inside the root the
+	// Pod mounts, so a contradictory pair fails here instead of failing every
+	// exec with an obscure path-escape error.
+	if cfg.Workspace != nil && cfg.Workdir != "" && cfg.Workdir != cfg.Workspace.Root {
+		return errors.Errorf("Config.Workdir %q and Config.Workspace.Root %q must be the same shared mount path on Kubernetes: mount that volume read-write at that exact path in both the agent and the shell containers", cfg.Workdir, cfg.Workspace.Root)
+	}
 
 	root := cfg.Workdir
 	if root == "" && cfg.Workspace != nil {
@@ -193,6 +207,16 @@ func validateKubernetesTarget(cfg *Config) error {
 		return errors.Wrap(err, "invalid Kubernetes workspace root")
 	}
 	return nil
+}
+
+// dnsSubdomainPattern matches a Kubernetes DNS subdomain: dot-separated DNS
+// labels, which is the syntax valid for Pod names.
+var dnsSubdomainPattern = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$`)
+
+// isDNSSubdomain reports whether name is a valid DNS subdomain (a valid Pod
+// name): at most 253 characters, dot-separated lowercase DNS labels.
+func isDNSSubdomain(name string) bool {
+	return len(name) <= 253 && dnsSubdomainPattern.MatchString(name)
 }
 
 // descriptionFor returns the embedded tool description: the backend-neutral

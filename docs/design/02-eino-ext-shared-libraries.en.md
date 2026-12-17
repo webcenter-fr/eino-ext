@@ -950,7 +950,8 @@ and no automatic retry of a command. `MaxConcurrentExecs` (default 4) bounds
 concurrency per tool; stdout and stderr drain into bounded buffers
 (`MaxCaptureBytes`, default 1 MiB) that keep reading past the cap and record the
 real totals. A non-zero exit status is data: client-go's `utilexec.ExitError`
-becomes `execResult.ExitCode` with no Go error. The working directory comes from
+becomes `execResult.ExitCode` with no Go error, and any other stream failure
+returns exit code `-1` with a wrapped error. The working directory comes from
 prefixing argv with `/usr/bin/env --chdir=<workspace> --` (no `sh -c`, no `cd`,
 no interpolation) after confining the path under the workspace root and rejecting
 symlink components. The model never chooses a namespace, Pod, container, image or
@@ -1009,8 +1010,9 @@ deleting, the shell container is ready, `shareProcessNamespace` is false,
 `automountServiceAccountToken` is explicitly false, the shell container is
 non-root with no privilege escalation, a read-only rootfs, dropped `ALL`
 capabilities, no added capabilities, a seccomp profile, no `Secret`
-env/envFrom/volume, no projected service-account token, no `hostPath`, the Pod
-has a non-zero `fsGroup`, and both containers mount the expected volume at the
+env/envFrom/volume (including a Secret projected into a `projected` volume), no
+projected service-account token, no `hostPath`, the Pod has a non-zero
+`fsGroup`, and both containers mount the expected volume at the
 expected path. The shell process receives no Kubernetes token; the agent's
 namespaced Role grants only `get` on `pods` and `create` on `pods/exec` with
 `resourceNames` pinned to its own Pod.

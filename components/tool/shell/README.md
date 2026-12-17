@@ -125,8 +125,9 @@ that must be ordered (`pipe` already serializes its steps).
   false`, `readOnlyRootFilesystem: true`, `privileged: false`,
   `capabilities.drop: ["ALL"]`, no added capabilities, `seccompProfile.type:
   RuntimeDefault` (or a reviewed `Localhost` profile);
-- no `Secret` env value, `secretRef` `envFrom`, `Secret` volume, projected
-  service-account-token volume, or `hostPath` volume on the shell;
+- no `Secret` env value, `secretRef` `envFrom`, `Secret` volume, Secret
+  projected into a `projected` volume, projected service-account-token volume,
+  or `hostPath` volume on the shell;
 - a non-zero Pod `fsGroup`;
 - both containers mounting one `emptyDir` or PVC volume at the same absolute
   path with the same `subPath`, read-write, and without mount propagation.

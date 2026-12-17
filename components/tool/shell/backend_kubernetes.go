@@ -191,9 +191,11 @@ func (b *kubernetesBackend) run(ctx context.Context, argv []string, stdin string
 	}
 
 	if ctxErr := ctx.Err(); ctxErr != nil {
+		result.ExitCode = -1
 		return result, errors.Wrapf(ctxErr, "shell exec in pod %s/%s container %q did not complete", b.cfg.Namespace, b.cfg.PodName, b.cfg.Container)
 	}
 
+	result.ExitCode = -1
 	return result, errors.Wrapf(streamErr, "failed to exec in pod %s/%s container %q", b.cfg.Namespace, b.cfg.PodName, b.cfg.Container)
 }
 
@@ -349,8 +351,8 @@ func checkShellIsolation(pod *corev1.Pod, shell *corev1.Container) error {
 			return errors.Append(ErrSidecarSecurity, errors.Errorf("shell container %q must not mount Secret volume %q", shell.Name, volume.Name))
 		case volume.HostPath != nil:
 			return errors.Append(ErrSidecarSecurity, errors.Errorf("shell container %q must not mount hostPath volume %q", shell.Name, volume.Name))
-		case volume.Projected != nil && projectsServiceAccountToken(volume.Projected):
-			return errors.Append(ErrSidecarSecurity, errors.Errorf("shell container %q must not mount the projected service-account token volume %q; mount it only into the agent container", shell.Name, volume.Name))
+		case volume.Projected != nil && projectsSecretOrToken(volume.Projected):
+			return errors.Append(ErrSidecarSecurity, errors.Errorf("shell container %q must not mount projected volume %q carrying a Secret or the service-account token; mount it only into the agent container", shell.Name, volume.Name))
 		}
 	}
 	return nil
@@ -448,9 +450,14 @@ func hasSeccompProfile(container *corev1.SeccompProfile, podSecurity *corev1.Pod
 	return profile.Type == corev1.SeccompProfileTypeRuntimeDefault || profile.Type == corev1.SeccompProfileTypeLocalhost
 }
 
-func projectsServiceAccountToken(projected *corev1.ProjectedVolumeSource) bool {
+// projectsSecretOrToken reports whether a projected volume carries Secret
+// material into the container, either as a projected Secret or as the
+// service-account token. Both are agent-only material; the shell sidecar must
+// never see them, so a Secret projected into a volume is rejected exactly like
+// a plain Secret volume.
+func projectsSecretOrToken(projected *corev1.ProjectedVolumeSource) bool {
 	for _, source := range projected.Sources {
-		if source.ServiceAccountToken != nil {
+		if source.Secret != nil || source.ServiceAccountToken != nil {
 			return true
 		}
 	}
@@ -478,7 +485,14 @@ func (b *kubernetesBackend) Check(ctx context.Context) (string, error) {
 		)
 	}
 
-	echo, err := b.run(ctx, []string{"/bin/echo", "ok"}, "", 4096)
+	// The echo probe goes through the same workspace-cwd wrapper as a real
+	// command: a missing GNU env or a broken workspace mount then fails the
+	// health check instead of passing while every real exec would fail.
+	echo, err := b.Exec(ctx, execRequest{
+		WorkspacePath: b.workspaceRoot,
+		Command:       []string{"/bin/echo", "ok"},
+		CaptureLimit:  4096,
+	})
 	if err != nil {
 		return "", err
 	}

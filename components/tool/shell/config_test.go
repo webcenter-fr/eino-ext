@@ -96,6 +96,51 @@ func TestNormalizeConfigKubernetesRequiresTarget(t *testing.T) {
 	assert.Contains(t, err.Error(), "BackendDagger")
 }
 
+func TestNormalizeConfigKubernetesTargetValidation(t *testing.T) {
+	setInClusterTarget(t)
+
+	t.Run("pod name must be a DNS subdomain", func(t *testing.T) {
+		for _, podName := range []string{"../other/pods/victim", "Agent-0", "agent 0", "agent_0"} {
+			_, err := normalizeConfig(&Config{
+				Workdir:    "/workspace",
+				Kubernetes: &KubernetesConfig{Namespace: "agents", PodName: podName},
+			})
+			require.Error(t, err, "pod name %q must be rejected at construction", podName)
+			assert.Contains(t, err.Error(), "valid pod name")
+		}
+	})
+
+	t.Run("dotted statefulset-style pod name is accepted", func(t *testing.T) {
+		cfg, err := normalizeConfig(&Config{
+			Workdir:    "/workspace",
+			Kubernetes: &KubernetesConfig{Namespace: "agents", PodName: "web-0.web.agents.svc.cluster.local"},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "web-0.web.agents.svc.cluster.local", cfg.Kubernetes.PodName)
+	})
+
+	t.Run("workdir must match the workspace root", func(t *testing.T) {
+		_, err := normalizeConfig(&Config{
+			Workdir:    "/mnt/ws",
+			Workspace:  &workspace.Layout{Root: "/workspace"},
+			Kubernetes: &KubernetesConfig{Namespace: "agents", PodName: "agent-0"},
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "must be the same shared mount path")
+		assert.Contains(t, err.Error(), "/mnt/ws")
+		assert.Contains(t, err.Error(), "/workspace")
+	})
+
+	t.Run("workdir equal to the workspace root is accepted", func(t *testing.T) {
+		_, err := normalizeConfig(&Config{
+			Workdir:    "/workspace",
+			Workspace:  &workspace.Layout{Root: "/workspace"},
+			Kubernetes: &KubernetesConfig{Namespace: "agents", PodName: "agent-0"},
+		})
+		require.NoError(t, err)
+	})
+}
+
 func TestNormalizeConfigKubernetesRejectsDaggerOnlyFields(t *testing.T) {
 	setInClusterTarget(t)
 
