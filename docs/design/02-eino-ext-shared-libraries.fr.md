@@ -1026,15 +1026,40 @@ par l'appelant (`pipe` sérialise déjà ses étapes).
 **Contrat de sécurité.** Chaque exec exécute `validateSidecarPod`, qui échoue
 fermé avec `ErrSidecarNotReady`/`ErrSidecarSecurity` : le Pod est en cours
 d'exécution et pas en suppression, le conteneur shell est prêt,
-`shareProcessNamespace` est faux, `automountServiceAccountToken` est explicitement
-faux, le conteneur shell est non-root sans escalade de privilèges, avec rootfs en
-lecture seule, capacités `ALL` retirées, aucune capacité ajoutée, un profil
-seccomp, aucun `Secret` en env/envFrom/volume (y compris un Secret projeté dans
-un volume `projected`), aucun token de service-account
-projeté, aucun `hostPath`, le Pod a un `fsGroup` non nul, et les deux conteneurs
-montent le volume attendu au chemin attendu. Le processus shell ne reçoit aucun
-token Kubernetes ; le Role namespacé de l'agent n'accorde que `get` sur `pods` et
-`create` sur `pods/exec` avec des `resourceNames` limités à son propre Pod.
+`shareProcessNamespace`, `hostPID`, `hostIPC` et `hostNetwork` sont tous faux (un
+namespace PID hôte ou partagé expose `/proc/<pid>/root` et `/proc/<pid>/environ`,
+donc l'environnement, les identifiants et le token de l'agent ; les namespaces
+hôte IPC et réseau contournent le contrat du sidecar et les contrôles d'egress du
+Pod), `automountServiceAccountToken` est explicitement faux, le conteneur shell
+est non-root sans escalade de privilèges, avec rootfs en lecture seule, capacités
+`ALL` retirées, aucune capacité ajoutée, un profil seccomp, aucun `Secret` en
+env/envFrom/volume (y compris un Secret projeté dans un volume `projected`), aucun
+`hostPath`, le Pod a un `fsGroup` non nul, et les deux conteneurs montent le
+volume attendu au chemin attendu.
+
+Deux règles de montage rendent la garantie sur le token structurelle :
+
+- Le **shell ne monte que des volumes `emptyDir`/PVC** : le workspace partagé et
+  un répertoire de travail privé (normalement `/tmp`). Toute autre source
+  (`Secret`, `ConfigMap`, tout volume `projected` y compris un Secret ou le token
+  de service-account, `CSI`, `DownwardAPI`, `hostPath`, NFS, `ephemeral`,
+  `image`) est refusée.
+- **Aucun conteneur (agent, init ou sidecar) ne monte un volume non
+  `emptyDir`/PVC au niveau ou sous la racine du workspace partagé.** Le shell lit
+  toute cette arborescence : un volume d'identifiants monté là par n'importe quel
+  conteneur serait lisible par des commandes pilotées par le modèle. Le token
+  projeté de l'agent sur `/var/run/secrets/kubernetes.io/serviceaccount` est hors
+  du workspace et reste valide.
+
+Le processus shell ne reçoit donc aucun token Kubernetes : une commande pilotée
+par le modèle ne peut pas utiliser l'identité du Pod pour modifier le Deployment
+courant avec `kubectl`, lire un Secret ou s'élever dans le cluster. Le Role
+namespacé de l'agent n'accorde que `get` sur `pods` et `create` sur `pods/exec`
+avec des `resourceNames` limités à son propre Pod. Il s'agit d'un contrat sur la
+spécification du Pod, pas d'un bac à sable d'identité : les identifiants ambiants
+du cloud ou du nœud (rôles d'instance, endpoints de métadonnées, drivers CSI de
+secrets accessibles depuis le shell) restent à la charge de la plateforme et
+exigent des contrôles d'egress et d'identité hors de cette librairie.
 
 **Limites de location.** Un sidecar dans le même Pod isole l'environnement et le
 système de fichiers de l'agent, pas le namespace réseau, l'identité du Pod, les

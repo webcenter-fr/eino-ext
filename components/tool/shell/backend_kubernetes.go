@@ -251,6 +251,15 @@ func validateSidecarPod(pod *corev1.Pod, cfg *KubernetesConfig, workspaceRoot st
 	if pod.Spec.ShareProcessNamespace != nil && *pod.Spec.ShareProcessNamespace {
 		return nil, errors.Append(ErrSidecarSecurity, errors.Errorf("Pod %s/%s sets shareProcessNamespace=true; the shell sidecar would see the agent environment", cfg.Namespace, cfg.PodName))
 	}
+	if pod.Spec.HostPID {
+		return nil, errors.Append(ErrSidecarSecurity, errors.Errorf("Pod %s/%s sets hostPID=true; a host PID namespace exposes /proc/<pid>/root and /proc/<pid>/environ, so model-directed commands could read the agent environment, credentials and Kubernetes token", cfg.Namespace, cfg.PodName))
+	}
+	if pod.Spec.HostIPC {
+		return nil, errors.Append(ErrSidecarSecurity, errors.Errorf("Pod %s/%s sets hostIPC=true; a host IPC namespace is forbidden by the sidecar contract because it exposes host shared memory and message queues", cfg.Namespace, cfg.PodName))
+	}
+	if pod.Spec.HostNetwork {
+		return nil, errors.Append(ErrSidecarSecurity, errors.Errorf("Pod %s/%s sets hostNetwork=true; a host network namespace is forbidden by the sidecar contract because it bypasses Pod egress controls and exposes host and metadata endpoints", cfg.Namespace, cfg.PodName))
+	}
 	if pod.Spec.AutomountServiceAccountToken == nil || *pod.Spec.AutomountServiceAccountToken {
 		return nil, errors.Append(ErrSidecarSecurity, errors.Errorf("Pod %s/%s must set automountServiceAccountToken: false and mount a projected token only into the agent container", cfg.Namespace, cfg.PodName))
 	}
@@ -265,6 +274,9 @@ func validateSidecarPod(pod *corev1.Pod, cfg *KubernetesConfig, workspaceRoot st
 		return nil, errors.Append(ErrSidecarSecurity, errors.Errorf("Pod %s/%s must run a distinct agent container named %q that shares the workspace volume", cfg.Namespace, cfg.PodName, cfg.AgentContainer))
 	}
 
+	if err := checkNoVolumesUnderWorkspace(pod, workspaceRoot); err != nil {
+		return nil, err
+	}
 	if err := checkShellHardening(shell, pod.Spec.SecurityContext); err != nil {
 		return nil, err
 	}
@@ -353,9 +365,53 @@ func checkShellIsolation(pod *corev1.Pod, shell *corev1.Container) error {
 			return errors.Append(ErrSidecarSecurity, errors.Errorf("shell container %q must not mount hostPath volume %q", shell.Name, volume.Name))
 		case volume.Projected != nil && projectsSecretOrToken(volume.Projected):
 			return errors.Append(ErrSidecarSecurity, errors.Errorf("shell container %q must not mount projected volume %q carrying a Secret or the service-account token; mount it only into the agent container", shell.Name, volume.Name))
+		case !allowsShellMount(volume):
+			return errors.Append(ErrSidecarSecurity, errors.Errorf(
+				"shell container %q mounts volume %q; the shell sidecar may mount only the shared workspace (emptyDir/PVC) and a private emptyDir scratch, never Secret, ConfigMap, projected, CSI, DownwardAPI or hostPath volumes",
+				shell.Name, volume.Name,
+			))
 		}
 	}
 	return nil
+}
+
+// checkNoVolumesUnderWorkspace rejects any volume other than an emptyDir or a
+// PVC mounted at or under the shared workspace root by any container. The shell
+// reads that tree, so credential material mounted there by the agent, an init
+// container or another container would be readable by model-directed commands.
+func checkNoVolumesUnderWorkspace(pod *corev1.Pod, workspaceRoot string) error {
+	cleanRoot := filepath.Clean(workspaceRoot)
+
+	containers := make([]corev1.Container, 0, len(pod.Spec.InitContainers)+len(pod.Spec.Containers))
+	containers = append(containers, pod.Spec.InitContainers...)
+	containers = append(containers, pod.Spec.Containers...)
+
+	for _, container := range containers {
+		for _, mount := range container.VolumeMounts {
+			if !fileutil.IsWithinPath(cleanRoot, filepath.Clean(mount.MountPath)) {
+				continue
+			}
+			volume := findVolume(pod.Spec.Volumes, mount.Name)
+			if volume == nil {
+				return errors.Append(ErrSidecarSecurity, errors.Errorf("container %q mounts undefined volume %q at %s, under the shared workspace %s", container.Name, mount.Name, mount.MountPath, cleanRoot))
+			}
+			if allowsShellMount(volume) {
+				continue
+			}
+			return errors.Append(ErrSidecarSecurity, errors.Errorf(
+				"container %q mounts volume %q at %s, under the shared workspace %s; the shell sidecar reads that tree, so only emptyDir or PVC volumes may be mounted there, never Secret, ConfigMap, projected token, CSI or DownwardAPI volumes",
+				container.Name, volume.Name, mount.MountPath, cleanRoot,
+			))
+		}
+	}
+	return nil
+}
+
+// allowsShellMount reports whether a volume source may be mounted where the
+// shell sidecar can read it: the shared workspace and a private scratch
+// directory are the only sanctioned sources.
+func allowsShellMount(volume *corev1.Volume) bool {
+	return volume.EmptyDir != nil || volume.PersistentVolumeClaim != nil
 }
 
 // checkSharedWorkspace enforces the same-volume/same-path mount contract that

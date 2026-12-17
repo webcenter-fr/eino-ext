@@ -117,17 +117,29 @@ that must be ordered (`pipe` already serializes its steps).
 `ErrSidecarSecurity`/`ErrSidecarNotReady` when the Pod does not satisfy:
 
 - Pod `Running`, not deleting, readiness reports the shell container ready;
-- `shareProcessNamespace` not `true` (a shared PID namespace exposes the agent's
-  environment through `/proc`);
+- no host namespaces: `shareProcessNamespace`, `hostPID`, `hostIPC` and
+  `hostNetwork` must all be unset or `false` (a host or shared PID namespace
+  exposes `/proc/<pid>/root` and `/proc/<pid>/environ`, hence the agent
+  environment, credentials and token; host IPC/network are host namespaces that
+  bypass the sidecar contract and Pod egress controls);
 - `automountServiceAccountToken: false` at Pod level, with the projected
   token/CA mounted **only** into the agent container;
 - shell container: `runAsNonRoot: true`, non-zero UID, `allowPrivilegeEscalation:
   false`, `readOnlyRootFilesystem: true`, `privileged: false`,
   `capabilities.drop: ["ALL"]`, no added capabilities, `seccompProfile.type:
   RuntimeDefault` (or a reviewed `Localhost` profile);
-- no `Secret` env value, `secretRef` `envFrom`, `Secret` volume, Secret
-  projected into a `projected` volume, projected service-account-token volume,
-  or `hostPath` volume on the shell;
+- no `Secret` env value, no `secretRef` `envFrom`;
+- the shell may mount **only** `emptyDir` and PVC volumes: the shared workspace
+  plus a private scratch directory (normally `/tmp`). Every other source —
+  `Secret`, `ConfigMap`, any `projected` volume (including a Secret or the
+  service-account token projected into it), `CSI`, `DownwardAPI`, `hostPath`,
+  NFS, `ephemeral`, `image` — is rejected;
+- no container (agent, init, or sidecar) may mount a non-`emptyDir`/PVC volume at
+  or under the shared workspace root. The shell reads that whole tree, so a
+  token, Secret, ConfigMap or CSI volume mounted there by any container would be
+  readable by model-directed commands. The agent's projected
+  service-account-token mount at `/var/run/secrets/kubernetes.io/serviceaccount`
+  is outside the workspace and stays valid;
 - a non-zero Pod `fsGroup`;
 - both containers mounting one `emptyDir` or PVC volume at the same absolute
   path with the same `subPath`, read-write, and without mount propagation.
@@ -271,6 +283,14 @@ silently — it returns the captured bytes with `ErrOutputLimit` instead.
 - Kubernetes: fixed target, fail-closed security preflight, read-only rootfs,
   no token, no secrets, no hostPath; the only writable paths are the shared
   workspace and the sidecar's own scratch volume.
+- **The model therefore gets no Kubernetes token.** The sidecar has no
+  service-account token, no Secret, no ConfigMap and no projected volume, so a
+  model-directed command cannot use the Pod's identity to `kubectl`-edit the
+  current Deployment, read a Secret, or escalate inside the cluster. This is a
+  static contract on the Pod spec: ambient cloud/node identity (instance roles,
+  metadata endpoints, provider CSI secret drivers reachable from the shell) is
+  **not** removed by it and still requires platform-side egress and identity
+  controls.
 - Dagger: session containers are keyed per session/profile/image/owner/repo and
   evicted on sweep, failed session creation, or `SessionIdleTTL` (default 1h).
 - Workspace files are untrusted data: the tool never sources, imports, or

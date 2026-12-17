@@ -705,6 +705,91 @@ func TestValidateSidecarPodSecurity(t *testing.T) {
 			},
 		},
 		{
+			name:   "host PID namespace",
+			mutate: func(p *corev1.Pod) { p.Spec.HostPID = true },
+		},
+		{
+			name:   "host IPC namespace",
+			mutate: func(p *corev1.Pod) { p.Spec.HostIPC = true },
+		},
+		{
+			name:   "host network namespace",
+			mutate: func(p *corev1.Pod) { p.Spec.HostNetwork = true },
+		},
+		{
+			name: "shell configMap volume",
+			mutate: func(p *corev1.Pod) {
+				addVolumeAndMount(p, 1, corev1.Volume{
+					Name: "agent-config",
+					VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
+						LocalObjectReference: corev1.LocalObjectReference{Name: "agent-config"},
+					}},
+				}, "/etc/agent-config")
+			},
+		},
+		{
+			name: "shell CSI volume",
+			mutate: func(p *corev1.Pod) {
+				addVolumeAndMount(p, 1, corev1.Volume{
+					Name:         "csi-secret",
+					VolumeSource: corev1.VolumeSource{CSI: &corev1.CSIVolumeSource{Driver: "secrets-store.csi.k8s.io"}},
+				}, "/mnt/secrets")
+			},
+		},
+		{
+			name: "shell projected configMap volume",
+			mutate: func(p *corev1.Pod) {
+				addVolumeAndMount(p, 1, corev1.Volume{
+					Name: "projected-config",
+					VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{Sources: []corev1.VolumeProjection{{
+						ConfigMap: &corev1.ConfigMapProjection{LocalObjectReference: corev1.LocalObjectReference{Name: "agent-config"}},
+					}}}},
+				}, "/projected")
+			},
+		},
+		{
+			name: "shell downwardAPI volume",
+			mutate: func(p *corev1.Pod) {
+				addVolumeAndMount(p, 1, corev1.Volume{
+					Name:         "downward",
+					VolumeSource: corev1.VolumeSource{DownwardAPI: &corev1.DownwardAPIVolumeSource{}},
+				}, "/etc/podinfo")
+			},
+		},
+		{
+			name: "agent projected token under workspace",
+			mutate: func(p *corev1.Pod) {
+				addVolumeAndMount(p, 0, corev1.Volume{
+					Name: "agent-token",
+					VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{Sources: []corev1.VolumeProjection{{
+						ServiceAccountToken: &corev1.ServiceAccountTokenProjection{Path: "token"},
+					}}}},
+				}, "/workspace/.kube")
+			},
+		},
+		{
+			name: "agent secret under workspace",
+			mutate: func(p *corev1.Pod) {
+				addVolumeAndMount(p, 0, corev1.Volume{
+					Name:         "agent-secret-nested",
+					VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "agent-token"}},
+				}, "/workspace/.secret")
+			},
+		},
+		{
+			name: "init container secret under workspace",
+			mutate: func(p *corev1.Pod) {
+				p.Spec.Volumes = append(p.Spec.Volumes, corev1.Volume{
+					Name:         "init-secret",
+					VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "agent-token"}},
+				})
+				p.Spec.InitContainers = []corev1.Container{{
+					Name:         "setup",
+					VolumeMounts: []corev1.VolumeMount{{Name: "init-secret", MountPath: "/workspace/init-secret"}},
+				}}
+			},
+		},
+		{
 			name: "shell securityContext missing",
 			mutate: func(p *corev1.Pod) {
 				p.Spec.Containers[1].SecurityContext = nil
@@ -730,6 +815,57 @@ func TestValidateSidecarPodAcceptsSecurePod(t *testing.T) {
 	cfg := &KubernetesConfig{Namespace: "ns", PodName: "agent", Container: "shell", AgentContainer: "agent"}
 
 	container, err := validateSidecarPod(securePod(), cfg, "/workspace")
+	require.NoError(t, err)
+	assert.Equal(t, "shell", container.Name)
+}
+
+// addVolumeAndMount attaches a volume and mounts it in the given container
+// index of the securePod fixture (0 = agent, 1 = shell).
+func addVolumeAndMount(pod *corev1.Pod, containerIndex int, volume corev1.Volume, mountPath string) {
+	pod.Spec.Volumes = append(pod.Spec.Volumes, volume)
+	pod.Spec.Containers[containerIndex].VolumeMounts = append(
+		pod.Spec.Containers[containerIndex].VolumeMounts,
+		corev1.VolumeMount{Name: volume.Name, MountPath: mountPath},
+	)
+}
+
+// TestValidateSidecarPodAcceptsAgentTokenOutsideWorkspace is the positive
+// control: the agent keeps its projected service-account token outside the
+// shared workspace and the shell keeps a private /tmp emptyDir, so the sidecar
+// contract holds while the model still gets no token.
+func TestValidateSidecarPodAcceptsAgentTokenOutsideWorkspace(t *testing.T) {
+	pod := securePod()
+
+	pod.Spec.Volumes = append(pod.Spec.Volumes,
+		corev1.Volume{
+			Name: "kube-api-access",
+			VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{Sources: []corev1.VolumeProjection{{
+				ServiceAccountToken: &corev1.ServiceAccountTokenProjection{
+					Audience:          "https://kubernetes.default.svc",
+					ExpirationSeconds: ptr(int64(3600)),
+					Path:              "token",
+				},
+			}}}},
+		},
+		corev1.Volume{
+			Name:         "shell-tmp",
+			VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
+		},
+	)
+
+	pod.Spec.Containers[0].VolumeMounts = append(pod.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{
+		Name:      "kube-api-access",
+		MountPath: "/var/run/secrets/kubernetes.io/serviceaccount",
+		ReadOnly:  true,
+	})
+	pod.Spec.Containers[1].VolumeMounts = append(pod.Spec.Containers[1].VolumeMounts, corev1.VolumeMount{
+		Name:      "shell-tmp",
+		MountPath: "/tmp",
+	})
+
+	cfg := &KubernetesConfig{Namespace: "ns", PodName: "agent", Container: "shell", AgentContainer: "agent"}
+
+	container, err := validateSidecarPod(pod, cfg, "/workspace")
 	require.NoError(t, err)
 	assert.Equal(t, "shell", container.Name)
 }
