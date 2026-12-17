@@ -149,7 +149,7 @@ func (t *MoveTool) Invoke(ctx context.Context, params *MoveParams) (string, erro
 
 // NewMoveTool creates the file_move tool against the given configuration.
 func NewMoveTool(ctx context.Context, cfg *Config) (*MoveTool, error) {
-	cfg, err := newConfig(cfg)
+	cfg, err := newConfig(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}

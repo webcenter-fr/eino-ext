@@ -41,8 +41,13 @@ type Layout struct {
 	SessionKey string `validate:"required" jsonschema:"description=ADK session-value key carrying the session id"`
 
 	// RequireSession fails closed when no session id is present instead of
-	// falling back to the "default" namespace.
+	// falling back to the default namespace.
 	RequireSession bool `validate:"omitempty" jsonschema:"description=Fail closed when no session id is present"`
+
+	// FallbackSessionSegment is the namespace used when no session id is present
+	// and RequireSession is false. An empty value keeps the literal "default"
+	// segment so direct struct literals stay byte-compatible.
+	FallbackSessionSegment string `validate:"omitempty,alphanum" jsonschema:"description=Fallback session segment when sessions are optional; default default"`
 }
 
 // NewLayout applies defaults to cfg, validates it, and verifies that Root is a
@@ -56,6 +61,9 @@ func NewLayout(cfg *Layout) (*Layout, error) {
 	if layout.SessionKey == "" {
 		layout.SessionKey = DefaultSessionKey
 	}
+	if layout.FallbackSessionSegment == "" {
+		layout.FallbackSessionSegment = DefaultSessionSegment
+	}
 	if err := validate.Struct(&layout); err != nil {
 		return nil, err
 	}
@@ -66,14 +74,26 @@ func NewLayout(cfg *Layout) (*Layout, error) {
 }
 
 // SessionDirFor returns <root>/<sessionSegment> for an explicit session id.
-// An empty session id maps to the literal "default" segment; a non-empty id is
-// hashed with fileutil.SessionDirName so distinct ids never collide.
+// An empty session id maps to the configured fallback segment (literal
+// "default" when the field is empty) so direct struct literals keep the
+// historical path; a non-empty id is hashed with fileutil.SessionDirName, which
+// yields a collision-resistant — not provably unique — namespace name. Session
+// names are identifiers, never an authorization boundary.
 func (l *Layout) SessionDirFor(session string) string {
-	segment := DefaultSessionSegment
+	return filepath.Join(l.Root, l.SessionSegmentFor(session))
+}
+
+// SessionSegmentFor returns the single directory segment used for a session id:
+// the configured fallback segment when the id is empty, its 16-hex digest
+// otherwise. The result never contains a path separator for a non-empty id.
+func (l *Layout) SessionSegmentFor(session string) string {
 	if session != "" {
-		segment = fileutil.SessionDirName(session)
+		return fileutil.SessionDirName(session)
 	}
-	return filepath.Join(l.Root, segment)
+	if l.FallbackSessionSegment != "" {
+		return l.FallbackSessionSegment
+	}
+	return DefaultSessionSegment
 }
 
 // sessionFromContext returns the session id carried in ctx, failing closed when
@@ -94,6 +114,47 @@ func (l *Layout) SessionDir(ctx context.Context) (string, error) {
 		return "", err
 	}
 	return l.SessionDirFor(session), nil
+}
+
+// EnsureSessionDir returns the same path as SessionDir and creates Root and the
+// session namespace with mode 0700 when they do not exist. It rejects a root or
+// session path that is a symlink or not a directory, and fails closed before
+// creating anything when RequireSession is set and no session is present.
+func (l *Layout) EnsureSessionDir(ctx context.Context) (string, error) {
+	dir, err := l.SessionDir(ctx)
+	if err != nil {
+		return "", err
+	}
+	if err := ensureDir(l.Root); err != nil {
+		return "", errors.Wrap(err, "workspace root")
+	}
+	if err := ensureDir(dir); err != nil {
+		return "", errors.Wrap(err, "workspace session directory")
+	}
+	return dir, nil
+}
+
+// ensureDir creates dir with mode 0700 when missing and verifies it is a real
+// directory (not a symlink) afterwards.
+func ensureDir(dir string) error {
+	fi, err := os.Lstat(dir)
+	switch {
+	case err == nil:
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return errors.Wrapf(ErrInvalidPath, "path %q is a symlink; symlinks are not allowed", dir)
+		}
+		if !fi.IsDir() {
+			return errors.Wrapf(ErrInvalidPath, "path %q is not a directory", dir)
+		}
+		return nil
+	case os.IsNotExist(err):
+		if mkErr := os.MkdirAll(dir, 0o700); mkErr != nil {
+			return errors.Wrapf(mkErr, "failed to create directory %q", dir)
+		}
+		return nil
+	default:
+		return errors.Wrapf(err, "failed to stat directory %q", dir)
+	}
 }
 
 // RepoDirFor returns <root>/<sessionSegment>/<owner>/<repo> for an explicit

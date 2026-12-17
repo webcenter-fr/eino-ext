@@ -2,7 +2,6 @@ package file
 
 import (
 	"context"
-	"os"
 
 	"emperror.dev/errors"
 	"github.com/cloudwego/eino/components/tool"
@@ -16,7 +15,7 @@ import (
 
 const fileWriteDescription = `
 ** General Purpose **
-It creates or overwrites a file in the session-scoped temporary directory.
+It creates, overwrites, or appends a UTF-8 text file in the session-scoped workspace.
 
 ** Output **
 It returns a JSON object with the file path, bytes written, and whether the
@@ -26,7 +25,9 @@ operation was an append or overwrite.
 - Paths are relative to the session directory and validated to prevent traversal.
 - Parent directories are created automatically if they don't exist.
 - By default, the file is overwritten (truncated). Set Append=true to append.
-- Content size is limited by the configured max write size (default 10MB).
+- Overwrites are atomic: readers never observe a partially written file.
+- Content is limited by the configured max write size (default 10MB) and must be
+  UTF-8 text; binary content is rejected.
 `
 
 // WriteParams holds the parameters for the file_write tool.
@@ -54,7 +55,7 @@ type WriteTool struct {
 
 var _ tool.InvokableTool = (*WriteTool)(nil)
 
-// Invoke validates the parameters and performs the write or append to operation.
+// Invoke validates the parameters and performs the write or append operation.
 func (t *WriteTool) Invoke(ctx context.Context, params *WriteParams) (string, error) {
 	if err := validate.Struct(params); err != nil {
 		return "", err
@@ -95,59 +96,31 @@ func (t *WriteTool) Invoke(ctx context.Context, params *WriteParams) (string, er
 		return "", err
 	}
 
-	safePath, err := resolvePath(t.cfg, ctx, params.Path, true)
+	written, err := t.cfg.store.WriteFile(ctx, params.Path, params.Content, params.Append)
 	if err != nil {
-		return "", err
-	}
-
-	// Reject if target exists and is a directory or symlink (defense in depth).
-	if fi, statErr := os.Lstat(safePath); statErr == nil {
-		if fi.IsDir() {
-			return "", errors.Errorf("path %q is a directory; cannot write a file over a directory", params.Path)
-		}
-		if fi.Mode()&os.ModeSymlink != 0 {
-			return "", errors.Errorf("path %q is a symlink; symlinks are not allowed", params.Path)
-		}
-	}
-
-	if err := TouchSession(ctx, t.cfg); err != nil {
 		return "", err
 	}
 
 	mode := "overwrite"
-	flag := os.O_CREATE | os.O_WRONLY | os.O_TRUNC
 	if params.Append {
 		mode = "append"
-		flag = os.O_CREATE | os.O_WRONLY | os.O_APPEND
 	}
-
-	f, err := os.OpenFile(safePath, flag, 0o644)
-	if err != nil {
-		return "", errors.Wrapf(err, "failed to open file %q for writing", params.Path)
-	}
-	defer func() { _ = f.Close() }()
-
-	n, err := f.WriteString(params.Content)
-	if err != nil {
-		return "", errors.Wrapf(err, "failed to write to file %q", params.Path)
-	}
-
 	output := &WriteOutput{
 		Path:  params.Path,
-		Bytes: n,
+		Bytes: written,
 		Mode:  mode,
 	}
 
-	result, err := json.Marshal(output)
+	encoded, err := json.Marshal(output)
 	if err != nil {
 		return "", errors.Wrap(err, "failed to marshal output")
 	}
-	return string(result), nil
+	return string(encoded), nil
 }
 
 // NewWriteTool creates the file_write tool against the given configuration.
 func NewWriteTool(ctx context.Context, cfg *Config) (*WriteTool, error) {
-	cfg, err := newConfig(cfg)
+	cfg, err := newConfig(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
