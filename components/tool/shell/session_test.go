@@ -31,13 +31,13 @@ func TestSessionKeyDerivation(t *testing.T) {
 	key = withWorkspace.key(context.Background(), "golang", "golang:1.22", "owner", "repo")
 	assert.Empty(t, key.session)
 
-	withoutWorkspace := newSessionManager(nil, &Config{})
+	withoutWorkspace := newSessionManager(nil, &Config{Backend: BackendDagger})
 	key = withoutWorkspace.key(context.Background(), "golang", "golang:1.22", "", "")
 	assert.Equal(t, sessionKey{profile: "golang", baseImage: "golang:1.22"}, key)
 }
 
 func TestSessionEvict(t *testing.T) {
-	sm := newSessionManager(nil, &Config{})
+	sm := newSessionManager(nil, &Config{Backend: BackendDagger})
 	key := sessionKey{profile: "golang", baseImage: "golang:1.22"}
 	sm.sessions[key] = &session{lastUsed: time.Now()}
 
@@ -48,7 +48,7 @@ func TestSessionEvict(t *testing.T) {
 
 func TestSessionEvictIdle(t *testing.T) {
 	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
-	sm := newSessionManager(nil, &Config{SessionIdleTTL: time.Hour})
+	sm := newSessionManager(nil, &Config{Backend: BackendDagger, SessionIdleTTL: time.Hour})
 	sm.now = func() time.Time { return now }
 
 	staleKey := sessionKey{profile: "stale"}
@@ -65,7 +65,7 @@ func TestSessionEvictIdle(t *testing.T) {
 }
 
 func TestSessionIdleTTLDefault(t *testing.T) {
-	sm := newSessionManager(nil, &Config{})
+	sm := newSessionManager(nil, &Config{Backend: BackendDagger})
 	assert.Equal(t, time.Hour, sm.idleTTL)
 }
 
@@ -73,7 +73,7 @@ func TestResolveWorkspacePathFallback(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("falls back to workdir", func(t *testing.T) {
-		tool := &Tool{cfg: &Config{Workdir: "/tmp/project"}}
+		tool := &Tool{cfg: &Config{Backend: BackendDagger, Workdir: "/tmp/project"}}
 		path, err := tool.resolveWorkspacePath(ctx, "", "")
 		require.NoError(t, err)
 		assert.Equal(t, "/tmp/project", path)
@@ -82,21 +82,21 @@ func TestResolveWorkspacePathFallback(t *testing.T) {
 	t.Run("owner and repo resolve the session workspace", func(t *testing.T) {
 		root := t.TempDir()
 		layout := &workspace.Layout{Root: root, SessionKey: "session"}
-		tool := &Tool{cfg: &Config{Workspace: layout}}
+		tool := &Tool{cfg: &Config{Backend: BackendDagger, Workspace: layout}}
 		path, err := tool.resolveWorkspacePath(ctx, "owner", "repo")
 		require.NoError(t, err)
 		assert.Equal(t, layout.RepoDirFor("", "owner", "repo"), path)
 	})
 
 	t.Run("owner without repo fails", func(t *testing.T) {
-		tool := &Tool{cfg: &Config{Workdir: "/tmp/project"}}
+		tool := &Tool{cfg: &Config{Backend: BackendDagger, Workdir: "/tmp/project"}}
 		_, err := tool.resolveWorkspacePath(ctx, "owner", "")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "together")
 	})
 
 	t.Run("owner/repo without workspace fails", func(t *testing.T) {
-		tool := &Tool{cfg: &Config{Workdir: "/tmp/project"}}
+		tool := &Tool{cfg: &Config{Backend: BackendDagger, Workdir: "/tmp/project"}}
 		_, err := tool.resolveWorkspacePath(ctx, "owner", "repo")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "Workspace")
@@ -108,8 +108,8 @@ func TestPrepareWorkspaceStatAndEvict(t *testing.T) {
 	root := t.TempDir()
 	layout := &workspace.Layout{Root: root, SessionKey: "session"}
 	tool := &Tool{
-		cfg:      &Config{Workspace: layout},
-		sessions: newSessionManager(nil, &Config{Workspace: layout}),
+		cfg:      &Config{Backend: BackendDagger, Workspace: layout},
+		sessions: newSessionManager(nil, &Config{Backend: BackendDagger, Workspace: layout}),
 	}
 
 	key := tool.sessions.key(ctx, "golang", "golang:1.22", "owner", "repo")
@@ -133,19 +133,19 @@ func TestPrepareWorkspaceStatAndEvict(t *testing.T) {
 }
 
 func TestBaseWorkdir(t *testing.T) {
-	assert.Equal(t, "/tmp/project", (&Tool{cfg: &Config{Workdir: "/tmp/project"}}).baseWorkdir())
+	assert.Equal(t, "/tmp/project", (&Tool{cfg: &Config{Backend: BackendDagger, Workdir: "/tmp/project"}}).baseWorkdir())
 
 	root := t.TempDir()
-	assert.Equal(t, root, (&Tool{cfg: &Config{Workspace: &workspace.Layout{Root: root}}}).baseWorkdir())
-	assert.Equal(t, "", (&Tool{cfg: &Config{}}).baseWorkdir())
+	assert.Equal(t, root, (&Tool{cfg: &Config{Backend: BackendDagger, Workspace: &workspace.Layout{Root: root}}}).baseWorkdir())
+	assert.Equal(t, "", (&Tool{cfg: &Config{Backend: BackendDagger}}).baseWorkdir())
 }
 
 func TestPrepareWorkspaceCreatesSharedSession(t *testing.T) {
 	root := t.TempDir()
 	layout := &workspace.Layout{Root: root, SessionKey: "session", FallbackSessionSegment: "default"}
 	tool := &Tool{
-		cfg:      &Config{Workspace: layout},
-		sessions: newSessionManager(nil, &Config{Workspace: layout}),
+		cfg:      &Config{Backend: BackendDagger, Workspace: layout},
+		sessions: newSessionManager(nil, &Config{Backend: BackendDagger, Workspace: layout}),
 	}
 
 	require.NoError(t, tool.prepareWorkspace(context.Background(), sessionKey{}, layout.SessionDirFor(""), "", ""))
@@ -159,8 +159,8 @@ func TestPrepareWorkspaceCreatesSharedSession(t *testing.T) {
 	blocker := filepath.Join(root, "blocker")
 	require.NoError(t, os.WriteFile(blocker, []byte("x"), 0o644))
 	blocked := &Tool{
-		cfg:      &Config{Workspace: &workspace.Layout{Root: filepath.Join(blocker, "nested"), SessionKey: "session"}},
-		sessions: newSessionManager(nil, &Config{}),
+		cfg:      &Config{Backend: BackendDagger, Workspace: &workspace.Layout{Root: filepath.Join(blocker, "nested"), SessionKey: "session"}},
+		sessions: newSessionManager(nil, &Config{Backend: BackendDagger}),
 	}
 	blocked.sessions.sessions[key] = &session{lastUsed: time.Now()}
 	err = blocked.prepareWorkspace(context.Background(), key, "", "", "")
@@ -172,7 +172,7 @@ func TestPrepareWorkspaceCreatesSharedSession(t *testing.T) {
 func TestResolveWorkspacePathSharedSession(t *testing.T) {
 	root := t.TempDir()
 	layout := &workspace.Layout{Root: root, SessionKey: "session", FallbackSessionSegment: "default"}
-	tool := &Tool{cfg: &Config{Workspace: layout}}
+	tool := &Tool{cfg: &Config{Backend: BackendDagger, Workspace: layout}}
 
 	path, err := tool.resolveWorkspacePath(context.Background(), "", "")
 	require.NoError(t, err)
@@ -185,7 +185,7 @@ func TestResolveWorkspacePathSharedSession(t *testing.T) {
 	assert.NotEqual(t, layout.Root, alice)
 
 	// Cache keys are isolated per session.
-	sm := newSessionManager(nil, &Config{Workspace: layout})
+	sm := newSessionManager(nil, &Config{Backend: BackendDagger, Workspace: layout})
 	aliceKey := sm.keyForSession("alice", "golang", "golang:1.22", "", "")
 	bobKey := sm.keyForSession("bob", "golang", "golang:1.22", "", "")
 	assert.NotEqual(t, aliceKey, bobKey)
@@ -197,7 +197,7 @@ func TestProfileDetectionUsesResolvedPath(t *testing.T) {
 	nodeDir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(nodeDir, "package.json"), []byte("{}"), 0o644))
 
-	tool := &Tool{cfg: &Config{}, resolver: profile.NewResolver()}
+	tool := &Tool{cfg: &Config{Backend: BackendDagger}, resolver: profile.NewResolver()}
 
 	goProfile, goImage, err := tool.resolveProfile(context.Background(), "", goDir)
 	require.NoError(t, err)
@@ -219,8 +219,8 @@ func TestPersistChangesFailsClosedInSharedSession(t *testing.T) {
 	layout := &workspace.Layout{Root: t.TempDir(), SessionKey: "session", FallbackSessionSegment: "default"}
 	newTool := func() *Tool {
 		return &Tool{
-			cfg:      &Config{Workspace: layout},
-			sessions: newSessionManager(nil, &Config{Workspace: layout}),
+			cfg:      &Config{Backend: BackendDagger, Workspace: layout},
+			sessions: newSessionManager(nil, &Config{Backend: BackendDagger, Workspace: layout}),
 			resolver: profile.NewResolver(),
 		}
 	}

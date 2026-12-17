@@ -15,7 +15,9 @@ tool to `grep`/`head`/`jq` it. `pipe` lets the model express that chain once:
 
 ```go
 pipeTool, err := pipe.NewPipeTool(ctx, &pipe.Config{
-	Shell: &shell.Config{Workdir: "/path/to/project"},
+	// The Kubernetes sidecar is the shell default: leave Backend empty inside
+	// the Pod, or pass a complete Kubernetes target.
+	Shell: &shell.Config{Workdir: "/workspace"},
 	Tools: map[string]tool.InvokableTool{
 		"my_reader": readerTool,
 	},
@@ -46,10 +48,10 @@ To allow write tools (e.g. Kubernetes) as `tool` steps:
 
 ```go
 pipeTool, err := pipe.NewPipeTool(ctx, &pipe.Config{
-	Shell:             &shell.Config{Workdir: "/path/to/project"},
-	Tools:             allTools,
-	WriteToolNames:    kubernetes.WriteToolNames(), // gate these names as steps
-	ExecutionAuthorizer: myAuthorizer,              // host approval store
+	Shell:               &shell.Config{Workdir: "/workspace"},
+	Tools:               allTools,
+	WriteToolNames:      kubernetes.WriteToolNames(), // gate these names as steps
+	ExecutionAuthorizer: myAuthorizer,                // host approval store
 })
 ```
 
@@ -62,8 +64,9 @@ grants it.
 
 Each `Step` sets **exactly one** of `shell` or `tool`:
 
-- `shell`: `{ "command": ["grep", "error"] }` — runs the command in the Dagger
-  sandbox. The previous step's stdout is piped to the command's stdin.
+- `shell`: `{ "command": ["grep", "error"] }` — runs the command in the shell
+  sandbox selected by `Config.Shell.Backend`. The previous step's stdout is
+  piped to the command's stdin.
 - `tool`: `{ "name": "my_reader", "args": { ... } }` — invokes a tool from
   `Config.Tools`. If `args` is omitted, the previous step's stdout is passed
   verbatim as the tool's raw JSON arguments. When there is no previous step (or
@@ -79,20 +82,24 @@ running `jq -c '{query: .}'` can produce the arguments for the next tool.
 ## Behavior
 
 - The pipeline is **buffered**: each step's output is materialized as a string
-  before the next step runs. Dagger exposes stdin as a full string, so true
-  streaming between steps is not possible.
+  before the next step runs. Both shell backends expose stdin as a full string,
+  so true streaming between steps is not possible.
 - A shell step that exits non-zero aborts the pipeline and reports the exit code
   and stderr. On success, stderr is dropped so it does not corrupt the next
   step's stdin.
 - `MaxOutputBytes` caps the data flowing between steps; `DefaultTimeout` bounds
   the whole pipeline (and each shell step).
 - Output is text-only; binary content may be mangled.
+- `pipe` forwards `Config.Shell` to `shell.NewShellTool` unchanged and has no
+  backend of its own: **an empty `Backend` now means the Kubernetes sidecar.**
+  Legacy pipelines that assumed Dagger must set `Backend: shell.BackendDagger`
+  explicitly (see `BREAKING_CHANGE.md`).
 
 ## Security
 
 - `pipe_exec` is **not gated** by the safety middleware: shell steps run in the
-  isolated, disposable Dagger sandbox and tool steps invoke read-only registered
-  tools, so no user confirmation is required. `dryRun=true` still returns a pure
+  isolated shell sandbox and tool steps invoke read-only registered tools, so no
+  user confirmation is required. `dryRun=true` still returns a pure
   preview without executing anything.
 - Every shell step runs through `shell.RawExec`, which **always** enforces the
   command blocklist.
@@ -107,9 +114,9 @@ running `jq -c '{query: .}'` can produce the arguments for the next tool.
   their own confirmation check (no grant reaches them).
 - Commands are typed `[]string`; the model never constructs a shell-language
   pipeline string, so there is no new injection surface.
-- Note: sandbox egress is currently not enforced (pre-existing) — the container
-  can reach the network, so the model can call out to reachable APIs from
-  within the sandbox.
+- Sandbox egress depends on the backend: the Dagger proxy is a soft control that
+  raw TCP tools bypass, and the Kubernetes sidecar's network namespace is
+  governed by the Pod's `NetworkPolicy`. Neither is a per-container guarantee.
 
 ## Checkup
 
@@ -118,4 +125,26 @@ results := pipe.Check(ctx, cfg)
 ```
 
 Delegates to `shell.Check` for the sandbox and reports the number of registered
-tools.
+tools. On Kubernetes, `shell.Check` validates the sidecar security contract and
+probes workspace writability with `test -w`.
+
+## Large pipeline steps
+
+`RawExec` must be able to hand a step's full output to the next step, so it
+returns `shell.ErrOutputLimit` instead of silently truncating. On the
+Kubernetes backend, a successful step is bounded by
+`Config.Shell.Kubernetes.MaxCaptureBytes` (default 1 MiB, maximum 10 MiB):
+
+```go
+shellCfg := &shell.Config{
+    Backend: shell.BackendKubernetes,
+    Kubernetes: &shell.KubernetesConfig{
+        // ...
+        MaxCaptureBytes: 8 << 20, // large intermediate results
+    },
+}
+```
+
+Raise it deliberately for large steps, or reduce the output in earlier commands
+(`jq`, `rg`, `head`). A step exceeding the limit aborts the pipeline with
+`ErrOutputLimit` rather than feeding a partial result to the next step.

@@ -1,7 +1,6 @@
 package shell
 
 import (
-	"bufio"
 	"context"
 	"fmt"
 	"strings"
@@ -17,8 +16,6 @@ import (
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/workspace"
 )
 
-const defaultExecTimeout = 5 * time.Minute
-
 // baseWorkdir returns the directory used for profile detection and as the
 // fallback workspace when no owner/repo is given.
 func (t *Tool) baseWorkdir() string {
@@ -29,6 +26,35 @@ func (t *Tool) baseWorkdir() string {
 		return t.cfg.Workspace.Root
 	}
 	return ""
+}
+
+// isKubernetes reports whether the effective backend is the Kubernetes sidecar.
+func (t *Tool) isKubernetes() bool {
+	return t.cfg != nil && ResolveBackend(t.cfg.Backend) == BackendKubernetes
+}
+
+// captureLimit returns the per-stream capture limit for the selected backend.
+// Dagger keeps its legacy unbounded behavior.
+func (t *Tool) captureLimit() int {
+	if t.isKubernetes() && t.cfg.Kubernetes != nil {
+		return t.cfg.Kubernetes.MaxCaptureBytes
+	}
+	return 0
+}
+
+// checkBackendOptions rejects per-call options the selected backend cannot
+// honor, before any backend work.
+func (t *Tool) checkBackendOptions(params *Params) error {
+	if !t.isKubernetes() {
+		return nil
+	}
+	if params.AllowLocalNetwork != nil {
+		return errors.Append(
+			ErrUnsupportedBackendOption,
+			errors.New("allowLocalNetwork cannot be honored by the Kubernetes sidecar backend; configure egress on the Pod network instead"),
+		)
+	}
+	return nil
 }
 
 // resolveWorkspacePath resolves the host directory mounted at /workspace. When
@@ -132,16 +158,35 @@ func (t *Tool) resolveImage(ctx context.Context, profileName, workdir string) (s
 	return "alpine:3.20", nil
 }
 
-func (t *Tool) getTimeout(params *Params) time.Duration {
-	if params.Timeout != "" {
-		if d, err := time.ParseDuration(params.Timeout); err == nil {
-			return d
-		}
+// parseTimeout parses a per-call timeout string. An empty value means "use the
+// configured default"; a malformed or non-positive value is an error instead of
+// an opaque immediate timeout.
+func parseTimeout(value string) (time.Duration, error) {
+	if value == "" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(value)
+	if err != nil {
+		return 0, errors.Wrapf(err, "invalid timeout %q (use a Go duration such as '30s' or '5m')", value)
+	}
+	if d <= 0 {
+		return 0, errors.Errorf("invalid timeout %q: a positive duration is required", value)
+	}
+	return d, nil
+}
+
+func (t *Tool) getTimeout(params *Params) (time.Duration, error) {
+	d, err := parseTimeout(params.Timeout)
+	if err != nil {
+		return 0, err
+	}
+	if d > 0 {
+		return d, nil
 	}
 	if t.cfg.DefaultTimeout > 0 {
-		return t.cfg.DefaultTimeout
+		return t.cfg.DefaultTimeout, nil
 	}
-	return defaultExecTimeout
+	return defaultExecTimeout, nil
 }
 
 func (t *Tool) dryRunPreview(params *Params) string {
@@ -169,35 +214,26 @@ func (t *Tool) Invoke(ctx context.Context, params *Params) (string, error) {
 		return t.dryRunPreview(params), nil
 	}
 
+	if err := t.checkBackendOptions(params); err != nil {
+		return "", err
+	}
+
 	re, err := filter.Compile(params.FilterPattern)
 	if err != nil {
 		return "", err
 	}
 
-	stdout, stderr, exitCode, err := t.runInWorkspace(ctx, params.Owner, params.Repo, params.Profile, params.Command, params.Stdin, t.getTimeout(params), params.PersistChanges)
+	timeout, err := t.getTimeout(params)
 	if err != nil {
 		return "", err
 	}
 
-	var lines []string
-	scanner := bufio.NewScanner(strings.NewReader(stdout))
-	for scanner.Scan() {
-		line := scanner.Text()
-		if re == nil || re.MatchString(line) {
-			lines = append(lines, line)
-		}
+	result, err := t.runInWorkspace(ctx, params.Owner, params.Repo, params.Profile, params.Command, params.Stdin, timeout, params.PersistChanges)
+	if err != nil {
+		return "", err
 	}
 
-	if stderr != "" {
-		if exitCode != 0 {
-			lines = append(lines, fmt.Sprintf("[exit code: %d]", exitCode))
-		}
-		lines = append(lines, stderr)
-	} else if exitCode != 0 {
-		lines = append(lines, fmt.Sprintf("[exit code: %d]", exitCode))
-	}
-
-	return strings.Join(lines, "\n"), nil
+	return strings.Join(formatResult(result, re, t.cfg.MaxOutputLines, t.cfg.MaxOutputBytes, t.isKubernetes()), "\n"), nil
 }
 
 // InvokeAsStream runs the shell command and returns a stream reader.
@@ -211,10 +247,11 @@ func (t *Tool) InvokeAsStream(ctx context.Context, params *Params) (*schema.Stre
 	}
 
 	if params.DryRun {
-		sr, sw := schema.Pipe[string](1)
-		sw.Send(t.dryRunPreview(params), nil)
-		sw.Close()
-		return sr, nil
+		return schema.StreamReaderFromArray([]string{t.dryRunPreview(params)}), nil
+	}
+
+	if err := t.checkBackendOptions(params); err != nil {
+		return nil, err
 	}
 
 	re, err := filter.Compile(params.FilterPattern)
@@ -222,41 +259,17 @@ func (t *Tool) InvokeAsStream(ctx context.Context, params *Params) (*schema.Stre
 		return nil, err
 	}
 
-	stdout, stderr, exitCode, err := t.runInWorkspace(ctx, params.Owner, params.Repo, params.Profile, params.Command, params.Stdin, t.getTimeout(params), params.PersistChanges)
+	timeout, err := t.getTimeout(params)
 	if err != nil {
 		return nil, err
 	}
 
-	sr, sw := schema.Pipe[string](100)
+	result, err := t.runInWorkspace(ctx, params.Owner, params.Repo, params.Profile, params.Command, params.Stdin, timeout, params.PersistChanges)
+	if err != nil {
+		return nil, err
+	}
 
-	go func() {
-		defer sw.Close()
-
-		scanner := bufio.NewScanner(strings.NewReader(stdout))
-		for scanner.Scan() {
-			line := scanner.Text()
-			if re == nil || re.MatchString(line) {
-				if closed := sw.Send(line, nil); closed {
-					return
-				}
-			}
-		}
-
-		if stderr != "" {
-			scannerStderr := bufio.NewScanner(strings.NewReader(stderr))
-			for scannerStderr.Scan() {
-				if closed := sw.Send(scannerStderr.Text(), nil); closed {
-					return
-				}
-			}
-		}
-
-		if exitCode != 0 {
-			sw.Send(fmt.Sprintf("[exit code: %d]", exitCode), nil)
-		}
-	}()
-
-	return sr, nil
+	return schema.StreamReaderFromArray(formatResult(result, re, t.cfg.MaxOutputLines, t.cfg.MaxOutputBytes, t.isKubernetes())), nil
 }
 
 // RawExec runs a command in the sandbox and returns its raw stdout, stderr and
@@ -265,8 +278,8 @@ func (t *Tool) InvokeAsStream(ctx context.Context, params *Params) (*schema.Stre
 // filtering are the caller's responsibility. It is NOT intended for direct
 // end-user invocation.
 func (t *Tool) RawExec(ctx context.Context, params RawExecParams) (stdout, stderr string, exitCode int, err error) {
-	if len(params.Command) == 0 {
-		return "", "", -1, errors.New("raw exec requires a non-empty command")
+	if err := validateCommand(params.Command); err != nil {
+		return "", "", -1, err
 	}
 
 	if err := toolkitsafety.CheckBlocklist(t.blocklist, params.Command); err != nil {
@@ -281,61 +294,131 @@ func (t *Tool) RawExec(ctx context.Context, params RawExecParams) (stdout, stder
 			timeout = defaultExecTimeout
 		}
 	}
-	return t.runInWorkspace(ctx, params.Owner, params.Repo, params.Profile, params.Command, params.Stdin, timeout, params.PersistChanges)
+
+	result, err := t.runInWorkspace(ctx, params.Owner, params.Repo, params.Profile, params.Command, params.Stdin, timeout, params.PersistChanges)
+	if err != nil {
+		return string(result.Stdout), string(result.Stderr), result.ExitCode, err
+	}
+
+	// A trusted pipeline must never receive silently truncated output.
+	if result.StdoutTruncated || result.StderrTruncated {
+		return string(result.Stdout), string(result.Stderr), -1, errors.Append(
+			ErrOutputLimit,
+			errors.Errorf(
+				"captured %d of %d stdout bytes and %d of %d stderr bytes: raise Config.Kubernetes.MaxCaptureBytes (maximum 10485760) or reduce the command output",
+				len(result.Stdout), result.StdoutTotal, len(result.Stderr), result.StderrTotal,
+			),
+		)
+	}
+	return string(result.Stdout), string(result.Stderr), result.ExitCode, nil
 }
 
-// runInWorkspace resolves the workspace/profile, prepares the session, executes
-// the command, and optionally exports container changes back to the host.
-func (t *Tool) runInWorkspace(ctx context.Context, owner, repo, profileName string, command []string, stdin string, timeout time.Duration, persist bool) (stdout, stderr string, exitCode int, err error) {
+// validateCommand rejects an empty argv and an empty executable name. Later
+// arguments may legitimately be empty strings.
+func validateCommand(command []string) error {
+	if len(command) == 0 {
+		return errors.New("a non-empty command is required")
+	}
+	if strings.TrimSpace(command[0]) == "" {
+		return errors.New("command[0] must be the executable name and cannot be empty")
+	}
+	return nil
+}
+
+// runInWorkspace resolves the workspace/target, prepares the sandbox, and
+// delegates execution to the selected backend. Non-zero exit codes are data; a
+// returned error means the command did not produce a trustworthy result.
+func (t *Tool) runInWorkspace(
+	ctx context.Context,
+	owner, repo, profileName string,
+	command []string,
+	stdin string,
+	timeout time.Duration,
+	persist bool,
+) (execResult, error) {
+	t.lifecycleMu.RLock()
+	defer t.lifecycleMu.RUnlock()
+	if t.closed {
+		return execResult{ExitCode: -1}, ErrToolClosed
+	}
+
+	if err := validateCommand(command); err != nil {
+		return execResult{ExitCode: -1}, err
+	}
+
 	workspacePath, err := t.resolveWorkspacePath(ctx, owner, repo)
 	if err != nil {
-		return "", "", -1, err
+		return execResult{ExitCode: -1}, err
 	}
 
-	// General shared-session export is unsupported: the Dagger export writes
-	// 0755 directories and 0644 files, bypassing the store's permissions and
-	// quotas. GitHub owner/repo persistence is unchanged.
+	kubernetes := t.isKubernetes()
+	if kubernetes {
+		if profileName != "" {
+			return execResult{ExitCode: -1}, errors.Append(
+				ErrUnsupportedBackendOption,
+				errors.New("the Kubernetes sidecar runs a fixed image; remove the profile parameter"),
+			)
+		}
+		if persist {
+			return execResult{ExitCode: -1}, errors.Append(
+				ErrUnsupportedBackendOption,
+				errors.New("persistChanges is a Dagger export feature; the Kubernetes sidecar writes to the shared workspace volume directly"),
+			)
+		}
+	}
 	if persist && t.cfg.Workspace != nil && owner == "" {
-		return "", "", -1, errors.New("persistChanges is not supported for a shared session workspace; filter or transform the output to stdout and persist artifacts explicitly with file_write")
-	}
-
-	resolvedProfile, baseImage, err := t.resolveProfile(ctx, profileName, workspacePath)
-	if err != nil {
-		return "", "", -1, err
+		// General shared-session export is unsupported: the Dagger export writes
+		// 0755 directories and 0644 files, bypassing the store's permissions and
+		// quotas. GitHub owner/repo persistence is unchanged.
+		return execResult{ExitCode: -1}, errors.New("persistChanges is not supported for a shared session workspace; filter or transform the output to stdout and persist artifacts explicitly with file_write")
 	}
 
 	execCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	key := t.sessions.key(execCtx, resolvedProfile, baseImage, owner, repo)
-	if err := t.prepareWorkspace(execCtx, key, workspacePath, owner, repo); err != nil {
-		return "", "", -1, err
-	}
-
-	ses, err := t.sessions.getOrCreate(execCtx, key)
-	if err != nil {
-		return "", "", -1, errors.Wrap(err, "failed to get session container")
-	}
-
-	stdout, stderr, exitCode, err = t.sessions.exec(execCtx, ses, workspacePath, command, stdin)
-	if err != nil {
-		return stdout, stderr, exitCode, err
-	}
-
-	if persist {
-		if err := t.sessions.export(execCtx, ses, workspacePath); err != nil {
-			return stdout, stderr, exitCode, err
+	var key sessionKey
+	if kubernetes {
+		// The sidecar image is fixed, so the key only carries the workspace
+		// bookkeeping that prepareWorkspace needs.
+		key = t.sessions.key(ctx, "", "", owner, repo)
+	} else {
+		resolvedProfile, baseImage, profileErr := t.resolveProfile(ctx, profileName, workspacePath)
+		if profileErr != nil {
+			return execResult{ExitCode: -1}, profileErr
 		}
+		key = t.sessions.key(ctx, resolvedProfile, baseImage, owner, repo)
 	}
-	return stdout, stderr, exitCode, nil
+
+	if err := t.prepareWorkspace(execCtx, key, workspacePath, owner, repo); err != nil {
+		return execResult{ExitCode: -1}, err
+	}
+
+	return t.backend.Exec(execCtx, execRequest{
+		Key:            key,
+		WorkspacePath:  workspacePath,
+		Command:        command,
+		Stdin:          stdin,
+		PersistChanges: persist,
+		CaptureLimit:   t.captureLimit(),
+	})
 }
 
-// Close shuts down the underlying Dagger client.
+// Close releases the selected backend. It is safe to call more than once and on
+// a zero-value Tool, and it waits for in-flight calls to finish.
 func (t *Tool) Close() error {
-	if t.client != nil {
-		return t.client.Close()
+	if t == nil {
+		return nil
 	}
-	return nil
+	t.lifecycleMu.Lock()
+	defer t.lifecycleMu.Unlock()
+	if t.closed {
+		return t.closeErr
+	}
+	t.closed = true
+	if t.backend != nil {
+		t.closeErr = t.backend.Close()
+	}
+	return t.closeErr
 }
 
 // Info returns metadata about the shell tool.

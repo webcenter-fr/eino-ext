@@ -2,10 +2,12 @@ package shell
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"k8s.io/client-go/kubernetes/fake"
 
 	toolkitsafety "github.com/webcenter-fr/eino-ext/libs/toolkit/safety"
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/validate"
@@ -112,7 +114,7 @@ func TestConfigDefaults(t *testing.T) {
 	})
 
 	t.Run("base image falls back to alpine", func(t *testing.T) {
-		cfg := &Config{Workdir: "/tmp"}
+		cfg := &Config{Backend: BackendDagger, Workdir: "/tmp"}
 		// Just verify the struct shapes are correct
 		assert.Equal(t, "/tmp", cfg.Workdir)
 		assert.Empty(t, cfg.BaseImage)
@@ -153,4 +155,108 @@ func TestDryRunNoMutation(t *testing.T) {
 		out += chunk
 	}
 	assert.Contains(t, out, `"dryRun": true`)
+}
+
+// TestBlocklistBypassAttempts proves that destructive commands cannot reach a
+// backend through path prefixes, interpreter one-liners, or wrapper binaries.
+func TestBlocklistBypassAttempts(t *testing.T) {
+	backend := &fakeBackend{}
+	factory, _, _ := newFakeFactory(backend)
+
+	tool, err := newShellTool(context.Background(), &Config{Backend: BackendDagger, Workdir: t.TempDir()}, factory)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = tool.Close() })
+
+	blocked := [][]string{
+		{"rm", "-rf", "/"},
+		{"/bin/rm", "-rf", "/"},
+		{"./rm", "x"},
+		{"/usr/bin/env", "rm", "x"},
+		{"busybox", "rm", "x"},
+		{"./busybox", "rm", "x"},
+		{"/bin/sh", "-c", "echo hi"},
+		{"bash", "-c", "echo hi"},
+		{"python3", "-c", "print(1)"},
+		{"node", "-e", "1"},
+		{"perl", "-e", "1"},
+		{"ruby", "-e", "1"},
+		{"php", "-r", "1"},
+		{"tar", "--to-command=sh", "-xf", "a.tar"},
+		{"xargs", "rm"},
+		{"openssl", "enc", "-aes-256-cbc"},
+		{"tee", "/etc/passwd"},
+		{"awk", "{print}"},
+	}
+
+	for _, command := range blocked {
+		t.Run(strings.Join(command, " "), func(t *testing.T) {
+			_, err := tool.Invoke(context.Background(), &Params{Command: command})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "blocked by security policy")
+
+			_, _, _, err = tool.RawExec(context.Background(), RawExecParams{Command: command})
+			require.Error(t, err)
+		})
+	}
+
+	assert.Zero(t, backend.callCount(), "blocked commands must never reach the backend")
+}
+
+func TestBlocklistAllowsSafeCommands(t *testing.T) {
+	backend := &fakeBackend{}
+	factory, _, _ := newFakeFactory(backend)
+
+	tool, err := newShellTool(context.Background(), &Config{Backend: BackendDagger, Workdir: t.TempDir()}, factory)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = tool.Close() })
+
+	for _, command := range [][]string{
+		{"ls", "-la"},
+		{"jq", ".items[]"},
+		{"rg", "error"},
+		{"head", "-n", "20"},
+		{"git", "status"},
+		{"printf", "hello"},
+	} {
+		t.Run(strings.Join(command, " "), func(t *testing.T) {
+			_, err := tool.Invoke(context.Background(), &Params{Command: command})
+			require.NoError(t, err)
+		})
+	}
+
+	assert.Equal(t, 6, backend.callCount())
+}
+
+func TestKubernetesUnsupportedOptions(t *testing.T) {
+	allowLocal := true
+
+	tests := []struct {
+		name   string
+		params *Params
+	}{
+		{name: "profile", params: &Params{Command: []string{"ls"}, Profile: "golang"}},
+		{name: "persistChanges", params: &Params{Command: []string{"ls"}, PersistChanges: true}},
+		{name: "allowLocalNetwork", params: &Params{Command: []string{"ls"}, AllowLocalNetwork: &allowLocal}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fakeShell := &fakeBackend{}
+			fixture := newKubernetesFixture(t, kubernetesConfig(nil), securePod())
+			fixture.backend.clientset = fake.NewSimpleClientset(securePod())
+
+			factory := func(context.Context, *Config) (backend, *sessionManager, error) {
+				return fakeShell, newSessionManager(nil, fixture.cfg), nil
+			}
+
+			tool, err := newShellTool(context.Background(), fixture.cfg, factory)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = tool.Close() })
+
+			_, err = tool.Invoke(context.Background(), tt.params)
+			require.Error(t, err)
+			assert.ErrorIs(t, err, ErrUnsupportedBackendOption)
+			assert.Zero(t, fakeShell.callCount(), "unsupported options must fail before the backend")
+		})
+	}
 }
