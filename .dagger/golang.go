@@ -8,8 +8,8 @@ import (
 
 const (
 	envtestK8sVersion  = "1.37.0"
-	golangciLintTag    = "v2.14.0"
-	govulncheckVersion = "v1.9.0"
+	golangciLintTag    = "v2.16.0"
+	govulncheckVersion = "v1.11.0"
 )
 
 // golang returns the upstream Golang module with the repository source. The
@@ -35,7 +35,7 @@ func (m *EinoExt) Vet(ctx context.Context) (string, error) {
 	return m.goContainer().WithExec([]string{"go", "vet", "./..."}).Stdout(ctx)
 }
 
-// Lint runs golangci-lint pinned to v2.14. It installs to /usr/local/bin,
+// Lint runs golangci-lint pinned to v2.16. It installs to /usr/local/bin,
 // outside the cache-mounted $GOPATH/bin.
 func (m *EinoExt) Lint(ctx context.Context) (string, error) {
 	return m.goContainer().
