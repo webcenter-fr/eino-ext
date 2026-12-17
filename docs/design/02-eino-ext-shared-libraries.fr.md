@@ -119,8 +119,8 @@ flowchart TB
 ```
 
 Un `workspace.Store` propre à la session est l'unique surface fichiers partagée
-par les outils `file_*`, le shell Dagger, le middleware d'offload et
-`contextopt`. Le modèle ne conserve qu'un chemin relatif (par exemple
+par les outils `file_*`, les sandboxes du shell (sidecar Kubernetes par défaut,
+Dagger en opt-in explicite), le middleware d'offload et `contextopt`. Le modèle ne conserve qu'un chemin relatif (par exemple
 `outputs/trunc/kubernetes_pod_log/ab12cd34.txt`) puis lit une plage de lignes ou
 un résultat de recherche à la demande : c'est le motif « contexte juste-à-temps »,
 et non un remplacement de la mémoire conversationnelle ou sémantique.
@@ -155,8 +155,8 @@ grafana / github.
 | `github` | `instance` | instance_list, issue_list/get, pr_list/get, org_repo_list, repo_search, repo_clone, repo_pull, file_read, file_search, file_list, file_write, file_edit, file_delete, file_copy, file_move, branch_checkout, status, diff | branch_create, release_create, issue_create/comment, pr_create/comment/review/suggest_change/request_reviewers, repo_settings_update, webhook_upsert, commit_push |
 
 Autres familles présentes dans le dépôt : `alertmanager`,
-`shell` (backé par Dagger), `file`, `s3`, `websearch`, `opensearch`,
-`opensearch_retriever`, `pipe`, `convertor`.
+`shell` (sidecar Kubernetes par défaut, Dagger en opt-in explicite), `file`,
+`s3`, `websearch`, `opensearch`, `opensearch_retriever`, `pipe`, `convertor`.
 
 **Contrat pour les outils d'écriture** (documenté sur chaque `WriteToolNames()`) :
 chaque nom listé **DOIT honorer `dryRun=true` comme un aperçu sans effet de
@@ -893,6 +893,12 @@ spécifique au langage par tâche (`EmitInternalEvents: true`). Attache
 optionnellement `components/middleware/safety` au superviseur et à chaque
 sous-agent (outils d'écriture = `shell.WriteToolNames()` par défaut).
 
+Le superviseur choisit une image Dagger par profil et transmet `NetworkPolicy` :
+il épingle donc `Backend: shell.BackendDagger` à la fois dans les configurations
+shell par profil et dans son propre check de santé. Le défaut Kubernetes du
+composant shell ne change donc pas son comportement, et aucune migration de
+configuration du superviseur n'est nécessaire.
+
 ```go
 type SupervisorConfig struct {
     Model        model.BaseChatModel     // requis
@@ -925,10 +931,153 @@ type SupervisorConfig struct {
 | `egress` | proxy egress HTTP/HTTPS par politique — « réseau local interdit par défaut » (blocs RFC1918, ULA IPv6, link-local, loopback, CGNAT, non spécifié et cloud-metadata) avec allowlist ; pour les conteneurs Dagger | `Policy{AllowHosts, AllowCIDRs, AllowLocalNetwork, DefaultDeny}`, `Policy.Allows(host, ip)`, `Policy.ProxyEnv(proxyURL)`, `NewProxy(ctx, pol)`, `Proxy.Serve(ctx, ln)`, `Proxy.Addr`, `Proxy.EnvVars` |
 | `osclient` | constructeur partagé du client OpenSearch v4 entre indexer/retriever/loader/memory | `Config{URLs, Username, Password, TLSSkipVerify}`, `New(ctx, cfg, timeout)` |
 | `dagger` | wrapper du client moteur Dagger (conteneurs OCI, volumes de cache partagés, bindings de proxy egress, montage/export de workspace) | `EngineConfig{RegistryAuth, LogOutput, Workdir}`, `NewClient(ctx, cfg)`, `Client.Container(ctx, baseImage, opts...)`, `WithWorkspace/WithWorkdir/WithCacheVolume/WithProfileCaches/WithEgressPolicy/WithUser/WithRegistryAuth`, `Client.EgressProxyService(ctx, pol)`, `ErrEgressProxyUnavailable`, `Client.ExportWorkspace(ctx, container, hostPath)`, `CacheKeyForProfile/Tool`, `CacheMountsForProfile` |
-| `workspace` | espace de travail de session : layout pour les clones GitHub et les sandboxes Dagger, plus un `Store` d'artefacts sécurisé implémentant `adk/filesystem.Backend` et `contentcomp.Store`, et la fabrique du middleware d'offload | `Layout{Root, SessionKey, RequireSession, FallbackSessionSegment}`, `NewLayout`, `SessionDir`, `EnsureSessionDir`, `RepoDir`, `Touch`, `StartGC`, `Exists`, `ResolvePath` ; `Config`, `DefaultConfig`, `NewStore`, `Store.ReadFile/WriteFile/Edit/List/Glob/Search/Put/Get/DeleteSessionFor/StartGC/Close`, `ErrSessionRequired/ErrInvalidPath/ErrNotFound/ErrFileTooLarge/ErrQuotaExceeded/ErrBinaryContent/ErrResultTooLarge/ErrClosed`, `NewOffloadMiddleware`, `OffloadConfig`, `CheckStore` |
-| `profile` | détection de type de projet + sélection d'image de base pour les sandboxes shell Dagger (fichiers marqueurs : go.mod, package.json, pyproject.toml, pom.xml, Cargo.toml, composer.json, …) | `Profile{Name, BaseImage, SystemPrompt, InstallCmd, ToolPresets, Env}`, `Resolver{ImageMap}`, `NewResolver(opts...)`, `Resolver.Resolve(ctx, workdir)`, `DefaultImageMap`, `WithImageOverrides` |
+| `workspace` | espace de travail de session : layout pour les clones GitHub et les sandboxes shell (volume partagé Kubernetes ou montage Dagger), plus un `Store` d'artefacts sécurisé implémentant `adk/filesystem.Backend` et `contentcomp.Store`, et la fabrique du middleware d'offload | `Layout{Root, SessionKey, RequireSession, FallbackSessionSegment}`, `NewLayout`, `SessionDir`, `EnsureSessionDir`, `RepoDir`, `Touch`, `StartGC`, `Exists`, `ResolvePath` ; `Config`, `DefaultConfig`, `NewStore`, `Store.ReadFile/WriteFile/Edit/List/Glob/Search/Put/Get/DeleteSessionFor/StartGC/Close`, `ErrSessionRequired/ErrInvalidPath/ErrNotFound/ErrFileTooLarge/ErrQuotaExceeded/ErrBinaryContent/ErrResultTooLarge/ErrClosed`, `NewOffloadMiddleware`, `OffloadConfig`, `CheckStore` |
+| `profile` | détection de type de projet + sélection d'image de base pour les sandboxes shell Dagger (fichiers marqueurs : go.mod, package.json, pyproject.toml, pom.xml, Cargo.toml, composer.json, …) ; utilisé uniquement avec un `BackendDagger` explicite, le sidecar Kubernetes exécutant une image de plateforme fixe | `Profile{Name, BaseImage, SystemPrompt, InstallCmd, ToolPresets, Env}`, `Resolver{ImageMap}`, `NewResolver(opts...)`, `Resolver.Resolve(ctx, workdir)`, `DefaultImageMap`, `WithImageOverrides` |
 
-### 10.1 Flux de données du workspace (store, shell, offload, contextopt)
+### 10.1 Backends du shell : sidecar Kubernetes (défaut) et Dagger (opt-in)
+
+`components/tool/shell` exécute des commandes sous forme d'argv dans un backend
+isolé. Le nom d'outil (`shell_exec`), les paramètres, la primitive de composition
+`RawExec` et le contrat de sortie sont identiques pour les deux backends.
+
+- `Config.Backend == ""` passe par `ResolveBackend` vers `DefaultBackend`, qui
+  vaut `BackendKubernetes`. Dagger n'est atteignable **que** via un
+  `shell.BackendDagger` explicite.
+- Il n'y a **aucun repli dans un sens ni dans l'autre**. Une cible manquante, une
+  configuration in-cluster absente ou un préflight de Pod en échec renvoie une
+  erreur actionnable qui nomme l'élément Kubernetes manquant et l'alternative
+  Dagger explicite ; l'autre backend n'est jamais construit.
+- Les réglages propres à Dagger (`BaseImage`, `Profiles`, `NetworkPolicy`,
+  `CacheKey`, `RegistryAuth`, `SessionIdleTTL`) et les options d'appel propres à
+  Dagger (`profile`, `persistChanges`, `allowLocalNetwork`) sont refusés avec
+  `ErrUnsupportedBackendOption` sur Kubernetes, y compris via le défaut
+  « backend vide ».
+- Sur Kubernetes, `Config.Workdir` (ou `Workspace.Root`) est le point de montage
+  du volume partagé et vaut `/workspace` par défaut ; le namespace, le Pod et les
+  noms de conteneurs viennent de `POD_NAMESPACE`, `POD_NAME`/`HOSTNAME`,
+  `SHELL_CONTAINER_NAME` et `AGENT_CONTAINER_NAME` sauf configuration explicite.
+
+**Transport.** `pods/exec` vers un conteneur configuré par l'administrateur dans
+un Pod configuré par l'administrateur : un exécuteur WebSocket d'abord, un
+exécuteur SPDY en repli limité aux échecs de négociation d'upgrade/proxy, un
+exécuteur par appel, et aucune reprise automatique d'une commande.
+`MaxConcurrentExecs` (4 par défaut) borne la concurrence par outil ; stdout et
+stderr sont drainés dans des buffers bornés (`MaxCaptureBytes`, 1 Mio par défaut)
+qui continuent de lire au-delà de la limite et enregistrent les totaux réels. Un
+statut de sortie non nul est une donnée : l'`utilexec.ExitError` de client-go
+devient `execResult.ExitCode` sans erreur Go. Le répertoire de travail vient d'un
+préfixe `/usr/bin/env --chdir=<workspace> --` (pas de `sh -c`, pas de `cd`, pas
+d'interpolation) après confinement du chemin sous la racine du workspace et rejet
+des composants symlink. Le modèle ne choisit jamais un namespace, un Pod, un
+conteneur, une image ou une identité.
+
+```mermaid
+flowchart LR
+    M[LLM] -->|shell_exec argv| T[components/tool/shell]
+    T -->|blocklist, workspace et validation des options| K[API Kubernetes]
+    K -->|pods/exec WebSocket ou SPDY| S[Conteneur sidecar shell]
+    A[Conteneur agent] <-->|même chemin absolu /workspace| V[(emptyDir ou PVC)]
+    S <-->|fichiers live| V
+    T -.opt-in Dagger explicite.-> D[Snapshots du moteur Dagger]
+    S -.aucun env, rootfs ni token de l'agent.-> X[Secrets de l'agent]
+    A --- N[Namespace réseau du Pod<br/>partagé avec le sidecar]
+    S --- N
+```
+
+**Contrat de stockage.** Le même volume nommé doit être monté en lecture-écriture
+au **même chemin absolu et avec le même `subPath` effectif** dans les conteneurs
+agent et shell (normalement `/workspace` dans les deux). Les modes d'accès
+contraignent des nœuds et des Pods, jamais des conteneurs : `ReadWriteOnce` et
+`ReadWriteOncePod` fonctionnent donc pour un agent + sidecar dans un même Pod ;
+`ReadWriteMany` est inutile pour cette topologie et ne sert que lorsque plusieurs
+Pods sur des nœuds différents écrivent simultanément.
+
+| Type de volume | Agent + sidecar dans un Pod | Exige | Survit au redémarrage du conteneur | Survit à la suppression du Pod |
+|---|---|---|---|---|
+| `emptyDir` | oui | même volume nommé, même chemin absolu, propriété inscriptible (`fsGroup`), `sizeLimit` optionnelle | oui | non |
+| `emptyDir{medium: Memory}` | oui | idem `emptyDir` plus une limite de taille stricte ; les écritures tmpfs comptent dans la mémoire de l'écrivain | oui | non |
+| PVC `ReadWriteOncePod` | oui | Kubernetes 1.29+ et un driver CSI supportant RWOP | oui | oui, si le PV/PVC est conservé |
+| PVC `ReadWriteOnce` | oui | un provisionneur RWO ; tous les conteneurs du Pod monté le partagent | oui | oui, si conservé et réattachable |
+| PVC `ReadWriteMany` | oui, mais inutile | provisionneur multi-nœuds | oui | oui |
+| `hostPath` | **interdit** | — | — | — |
+
+Les modes d'accès contrôlent l'attachement, pas la protection en écriture une fois
+monté. Un sidecar non-root durci avec un rootfs en lecture seule ne peut pas
+écrire un volume `root:root 0755` : le Pod doit définir un
+`securityContext.fsGroup` non nul (`fsGroupChangePolicy: OnRootMismatch` évite un
+chown récursif à chaque montage ; la politique ne s'applique qu'aux types de
+volumes dont la propriété est contrôlée par `fsGroup`, et les drivers CSI gérant
+`VOLUME_MOUNT_GROUP` peuvent le faire eux-mêmes). Un volume possédé par root ou
+non inscriptible est une erreur de déploiement, pas un bug de la librairie :
+`shell.Check` exécute `/usr/bin/test -w <workspace>` et renvoie
+`ErrWorkspaceNotWritable` avec le chemin, le statut de sortie et le remède
+`fsGroup`/propriété, sans fuiter stderr ni valeur de secret.
+
+Le rootfs de l'image de l'agent et son `/tmp` privé ne sont **pas** le volume
+partagé et ne peuvent jamais apparaître dans le shell. Les artefacts partagés vont
+dans le montage ; un espace de travail réservé à l'agent exige un `emptyDir`
+distinct monté uniquement dans l'agent, et le `/tmp` du sidecar est un `emptyDir`
+distinct réservé au sidecar. Les écritures de l'agent, du sidecar et des exec
+concurrents sont des opérations POSIX non synchronisées : aucun verrou, aucune
+transaction, aucune résolution de conflit. Les workflows ordonnés sont sérialisés
+par l'appelant (`pipe` sérialise déjà ses étapes).
+
+**Contrat de sécurité.** Chaque exec exécute `validateSidecarPod`, qui échoue
+fermé avec `ErrSidecarNotReady`/`ErrSidecarSecurity` : le Pod est en cours
+d'exécution et pas en suppression, le conteneur shell est prêt,
+`shareProcessNamespace` est faux, `automountServiceAccountToken` est explicitement
+faux, le conteneur shell est non-root sans escalade de privilèges, avec rootfs en
+lecture seule, capacités `ALL` retirées, aucune capacité ajoutée, un profil
+seccomp, aucun `Secret` en env/envFrom/volume, aucun token de service-account
+projeté, aucun `hostPath`, le Pod a un `fsGroup` non nul, et les deux conteneurs
+montent le volume attendu au chemin attendu. Le processus shell ne reçoit aucun
+token Kubernetes ; le Role namespacé de l'agent n'accorde que `get` sur `pods` et
+`create` sur `pods/exec` avec des `resourceNames` limités à son propre Pod.
+
+**Limites de location.** Un sidecar dans le même Pod isole l'environnement et le
+système de fichiers de l'agent, pas le namespace réseau, l'identité du Pod, les
+services en loopback ni les autres répertoires d'un volume partagé. Un Pod est un
+domaine de confiance shell : utiliser des Pods et volumes séparés pour des
+locataires mutuellement hostiles, ne pas exposer d'API agent privilégiée non
+authentifiée sur le loopback du Pod, et se rappeler qu'un `NetworkPolicy`
+ordinaire voit le Pod et non le conteneur : des besoins d'egress différents entre
+agent et shell exigent des Pods séparés (ou Dagger explicite). Les répertoires de
+session du workspace sont des identifiants, pas des frontières d'autorisation.
+
+**Sortie.** `Invoke` et le rejeu de stream partagent un seul formateur : stdout
+filtré, un cadre `[stderr]` explicite, `[exit code: N]` après les diagnostics, et
+des marqueurs qui nomment les limites, les totaux et le conseil d'affinage. Les
+défauts Kubernetes sont 64 Kio et 500 lignes par flux (`MaxOutputBytes`,
+`MaxOutputLines`) ; Dagger conserve une présentation illimitée sauf configuration,
+et aucun des deux ne tronque silencieusement. L'UTF-8 invalide et les octets NUL
+sont remplacés et signalés. Le texte `Invoke`/stream Kubernetes passe par
+`redact.Text`, tandis que `RawExec` ne masque jamais et renvoie `ErrOutputLimit`
+avec les octets capturés lorsqu'un flux dépasse `MaxCaptureBytes`, au lieu de
+livrer un résultat partiel à un pipeline de confiance.
+
+**Chemin Dagger (opt-in explicite).** La détection de profil choisit une image
+OCI, un snapshot de conteneur est mis en cache par
+`{session, profile, baseImage, owner, repo}` avec les volumes de cache apt, le
+service de proxy egress est lié quand `NetworkPolicy` est défini, et `/workspace`
+est remonté à chaque exec. Les écritures sont jetables sauf si un appel de clone
+GitHub pose `persistChanges: true`, qui exporte `/workspace` et synchronise les
+entrées hors `.git` (refusé en mode session partagée générale). `SessionIdleTTL`
+(1 h par défaut) évince les snapshots inactifs. `profilesupervisor` épingle
+`BackendDagger` à la fois dans sa construction par profil et dans son check de
+santé : il continue donc de sélectionner des images par profil quel que soit le
+défaut du shell.
+
+**Stratégie de test.** La couverture Kubernetes utilise un clientset factice et un
+`remotecommand.Executor` factice : readiness, RBAC, chaque violation de
+durcissement/montage/`fsGroup`, wrapping du cwd, codes de sortie, erreurs de
+transport sans reprise, capture bornée, concurrence, résultats de `test -w` et
+requête d'URL `pods/exec` sont déterministes et n'exigent ni cluster ni Dagger.
+Les tests opt-in (`EINO_K8S_SHELL_E2E`, `EINO_DAGGER_E2E`) journalisent le premier
+appel et le p50 à chaud pour la même séquence d'echo plus le comportement en
+sortie volumineuse ; ils n'imposent aucun seuil de temps et aucune affirmation de
+latence ou de qualité de réponse n'est faite sans ces chiffres.
+
+### 10.2 Flux de données du workspace (store, shell, offload, contextopt)
 
 Le système de fichiers hôte est l'unique source de vérité. Deux dispositions
 coexistent :
@@ -946,7 +1095,10 @@ coexistent :
 
 Seuls des chemins relatifs à la session traversent la frontière outil/LLM : le
 même chemin vaut dans `file_read` et comme `/workspace/<chemin>` dans la
-sandbox.
+sandbox. Avec le backend sidecar Kubernetes, le chemin de la sandbox est le
+volume partagé lui-même : une écriture est immédiatement visible pour les outils
+`file_*`, et `persistChanges` ne s'applique pas (l'appel est refusé). Le chemin
+d'export/synchronisation du diagramme est celui du backend Dagger.
 
 ```mermaid
 flowchart LR
@@ -1004,7 +1156,7 @@ Autres `libs/` :
 | `sparkhistory` | client REST autonome en lecture seule du Spark History Server (Resty v2.17.2) : `Config`/`API` exportés, DTO bruts SHS v1, `SparkTimestamp`, `APIError` typée — §3.1 et §14.9 |
 | `summarizer` | interface `Summarizer` + `SummarizerFunc` — §6.4 |
 
-### 10.2 Application de la politique d'egress (proxy via tunnel hôte)
+### 10.3 Application de la politique d'egress (proxy via tunnel hôte)
 
 `WithEgressPolicy(pol)` lie un proxy fonctionnel et définit les variables
 d'environnement du proxy dans le conteneur. Le proxy est le vrai `egress.Proxy`
@@ -1020,6 +1172,12 @@ dialecte ACL étranger, rien n'est compilé dans le moteur, et aucune image de
 proxy n'est à publier. Les proxys sont mis en cache par empreinte de politique :
 un seul listener et une seule goroutine servent tous les conteneurs qui
 partagent une politique équivalente ; `Client.Close()` les arrête tous.
+
+La politique n'est consultée que par le backend Dagger. `Params.AllowLocalNetwork`
+est déclaré dans l'API du shell mais n'a aucun consommateur à l'exécution dans ce
+dépôt : il ne peut ni élargir ni restreindre l'egress ; sur Kubernetes le
+paramètre est refusé avec `ErrUnsupportedBackendOption`, et l'egress est ce que le
+`NetworkPolicy` du Pod autorise pour l'ensemble du Pod.
 
 Une politique nulle est un no-op strict : pas de proxy, pas de binding de
 service, pas de variable d'environnement. Si une politique est définie mais que
@@ -1125,6 +1283,7 @@ Chaque nouveau composant/middleware/lib suit :
 | Mémoire long terme | `components/agent/memory` | retrieve → enrich → extract → store ; maintainer ; mode trace |
 | Qualité de prompt | `components/middleware/promptenhance`, `libs/promptenhance` | réécriture par petit modèle + interruption de confirmation humaine |
 | Attribution d'agent | `components/middleware/agentattr` | métadonnées agent/modèle dans le contexte des callbacks |
+| Workspace | `libs/toolkit/workspace`, `components/tool/github`, `components/tool/shell` | le clone hôte est la source de vérité ; le sidecar Kubernetes partage le volume live, Dagger monte un snapshot à chaque exec ; l'export opt-in Dagger exclut `.git` |
 
 ---
 
