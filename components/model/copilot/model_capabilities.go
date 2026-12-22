@@ -6,17 +6,28 @@ import (
 	"emperror.dev/errors"
 )
 
-// modelCapability is the resolved set of routing/capability facts for a model
+// Capability is the resolved set of routing/capability facts for a model
 // ID. It is the single source of truth for the five "supporting a model"
 // decisions: endpoint routing, temperature, session token, reasoning efforts,
-// and Fusion recognition.
-type modelCapability struct {
+// and Fusion recognition. Exported so downstream applications can query
+// model capabilities without duplicating the resolution logic.
+type Capability struct {
 	UsesResponses     bool     // prefer /responses over /chat/completions
 	OmitTemperature   bool     // reasoning: never send temperature
 	NeedsSessionToken bool     // acquire Copilot-Session-Token before the call
 	ReasoningEfforts  []string // allowed reasoning_effort values (empty = unknown)
 	Fusion            bool     // model ID is the Fusion routing sentinel
 }
+
+// SupportsTemperature reports whether the model accepts the temperature
+// parameter. It is the inverse of OmitTemperature.
+func (c Capability) SupportsTemperature() bool {
+	return !c.OmitTemperature
+}
+
+// modelCapability is kept as an unexported alias for backward compatibility
+// within the package.
+type modelCapability = Capability
 
 // capabilityRule is one row in the declarative fallback table used when the
 // catalog is not cached. Exactly one of ID (exact, lowercase) or Prefix
@@ -82,15 +93,29 @@ func findCatalogModel(modelID string, catalog []ModelInfo) (ModelInfo, bool) {
 	return ModelInfo{}, false
 }
 
-// resolveCapability returns the capability facts for modelID, consulted in
-// order: cached catalog (authoritative) → knownModelRules table → legacy
-// heuristic. It never panics on an empty catalog or a missing endpoint list.
+// ResolveCapability returns the capability facts for modelID, consulted in
+// order: cached catalog → knownModelRules table → legacy heuristic. It never
+// panics on an empty catalog or a missing endpoint list.
+//
+// For OmitTemperature, the catalog and table results are UNIONED (logical OR)
+// rather than the catalog overriding the table. This prevents a catalog
+// regression (e.g. a gpt-6 model listed with SupportsReasoning=false) from
+// reintroducing the temperature 400 error that the table rule protects against.
+// Exported so downstream applications can query capabilities directly.
+func ResolveCapability(modelID string, catalog []ModelInfo) Capability {
+	return resolveCapability(modelID, catalog)
+}
+
+// resolveCapability is the internal implementation of ResolveCapability.
 func resolveCapability(modelID string, catalog []ModelInfo) modelCapability {
 	id := strings.ToLower(strings.TrimSpace(modelID))
 
-	// 1. Catalog: authoritative when populated and the model advertises
-	//    supported_endpoints. A missing endpoint list means "unknown
-	//    preference", so fall through to the table/heuristic.
+	// 1. Catalog: authoritative for endpoint routing and reasoning efforts
+	//    when populated and the model advertises supported_endpoints.
+	//    OmitTemperature is UNIONED with the table rule (see below) so a
+	//    catalog regression cannot re-enable temperature for models the
+	//    table knows must omit it.
+	var catalogCap *modelCapability
 	if mi, ok := findCatalogModel(modelID, catalog); ok && len(mi.SupportedEndpoints) > 0 {
 		c := modelCapability{
 			NeedsSessionToken: needsSessionToken(modelID),
@@ -106,15 +131,34 @@ func resolveCapability(modelID string, catalog []ModelInfo) modelCapability {
 		// The catalog carries no explicit temperature flag; a reasoning-capable
 		// model is assumed to reject temperature, so reasoning implies
 		// omission — except Grok, which accepts temperature even though it is a
-		// reasoning model. Keeping temperature for Grok in both the catalog and
-		// table paths keeps this decision consistent with the fallback table.
+		// reasoning model.
 		c.OmitTemperature = mi.SupportsReasoning && !strings.HasPrefix(id, "grok-")
-		return c
+		catalogCap = &c
 	}
 
 	// 2. Declarative table: exact ID first, then first matching prefix.
+	var tableCap *modelCapability
 	if r, ok := lookupRule(id); ok {
-		return ruleToCapability(r)
+		c := ruleToCapability(r)
+		tableCap = &c
+	}
+
+	// Union semantics: if both catalog and table have results, merge them.
+	// OmitTemperature is OR'ed (either source saying "omit" wins). Other
+	// fields prefer the catalog (authoritative) when present.
+	if catalogCap != nil && tableCap != nil {
+		merged := *catalogCap
+		merged.OmitTemperature = catalogCap.OmitTemperature || tableCap.OmitTemperature
+		if len(merged.ReasoningEfforts) == 0 {
+			merged.ReasoningEfforts = tableCap.ReasoningEfforts
+		}
+		return merged
+	}
+	if catalogCap != nil {
+		return *catalogCap
+	}
+	if tableCap != nil {
+		return *tableCap
 	}
 
 	// 3. Legacy heuristic fallback.
@@ -141,6 +185,13 @@ func ruleToCapability(r capabilityRule) modelCapability {
 // catalog snapshot.
 func (m *CopilotModel) capability(modelID string) modelCapability {
 	return resolveCapability(modelID, m.getCachedModels())
+}
+
+// Capability resolves the capability facts for modelID against the cached
+// catalog snapshot. Exported so downstream applications can query the
+// capabilities of the models this client knows about.
+func (m *CopilotModel) Capability(modelID string) Capability {
+	return m.capability(modelID)
 }
 
 // catalogHasChatCompletions reports whether modelID is known to the catalog and

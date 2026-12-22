@@ -666,7 +666,7 @@ func (m *CopilotModel) sendChatRequestOnce(ctx context.Context, payload []byte, 
 	if resp.StatusCode != http.StatusOK {
 		bodyPreview := redactErrorBody(respBody)
 		m.logger.Errorf("copilot: %d-byte chat request failed with %d: %s (model=%s, msgs=%d, tools=%d)", len(payload), resp.StatusCode, bodyPreview, body.Model, len(body.Messages), len(body.Tools))
-		return nil, errors.Errorf("copilot: API returned status %d: %s", resp.StatusCode, bodyPreview)
+		return nil, errors.Errorf("copilot: chat completions API call for model %q returned status %d: %s", body.Model, resp.StatusCode, bodyPreview)
 	}
 
 	return respBody, nil

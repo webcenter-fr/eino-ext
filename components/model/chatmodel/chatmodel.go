@@ -44,6 +44,8 @@ const (
 	// Off disables reasoning. For OpenAI/github-copilot the reasoning effort field is
 	// left unset; for Ollama the think toggle is false.
 	Off ThinkingLevel = "off"
+	// Minimal maps to the provider's minimal reasoning effort (gpt-6 family).
+	Minimal ThinkingLevel = "minimal"
 	// Low maps to the provider's lowest reasoning effort.
 	Low ThinkingLevel = "low"
 	// Medium maps to the provider's medium reasoning effort and is the default
@@ -51,6 +53,8 @@ const (
 	Medium ThinkingLevel = "medium"
 	// High maps to the provider's highest reasoning effort.
 	High ThinkingLevel = "high"
+	// XHigh maps to the provider's extra-high reasoning effort (gpt-6 family).
+	XHigh ThinkingLevel = "xhigh"
 )
 
 // Provider identifies a chat model provider.
@@ -84,14 +88,18 @@ func ParseThinkingLevel(s string) (ThinkingLevel, error) {
 		return Off, nil
 	case "true":
 		return Medium, nil
+	case "minimal":
+		return Minimal, nil
 	case "low":
 		return Low, nil
 	case "medium":
 		return Medium, nil
 	case "high":
 		return High, nil
+	case "xhigh":
+		return XHigh, nil
 	default:
-		return "", errors.Errorf("chatmodel: unknown thinking level: %q", s)
+		return "", errors.Errorf("chatmodel: unknown thinking level: %q (valid: off, minimal, low, medium, high, xhigh)", s)
 	}
 }
 
@@ -113,7 +121,7 @@ type Config struct {
 	Temperature float32 `validate:"gte=0,lte=2" jsonschema:"description=Sampling temperature"`
 
 	// Thinking is the reasoning level. Off omits reasoning.
-	Thinking ThinkingLevel `jsonschema:"description=Reasoning level: off, low, medium, or high"`
+	Thinking ThinkingLevel `jsonschema:"description=Reasoning level: off, minimal, low, medium, high, or xhigh"`
 
 	// MaxOutputTokens caps generated output tokens. 0 leaves the provider
 	// default unset.
@@ -278,12 +286,16 @@ func newOpenAI(ctx context.Context, cfg *Config) (model.ToolCallingChatModel, er
 // leave the reasoning effort unset.
 func reasoningEffort(l ThinkingLevel) (openai.ReasoningEffortLevel, bool) {
 	switch l {
+	case Minimal:
+		return openai.ReasoningEffortLevel("minimal"), true
 	case Low:
 		return openai.ReasoningEffortLevelLow, true
 	case Medium:
 		return openai.ReasoningEffortLevelMedium, true
 	case High:
 		return openai.ReasoningEffortLevelHigh, true
+	case XHigh:
+		return openai.ReasoningEffortLevel("xhigh"), true
 	default:
 		return "", false
 	}
