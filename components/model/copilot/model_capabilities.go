@@ -94,14 +94,18 @@ func findCatalogModel(modelID string, catalog []ModelInfo) (ModelInfo, bool) {
 }
 
 // ResolveCapability returns the capability facts for modelID, consulted in
-// order: cached catalog → knownModelRules table → legacy heuristic. It never
-// panics on an empty catalog or a missing endpoint list.
+// order: the given catalog → knownModelRules table → legacy heuristic. It never
+// panics on an empty catalog or a missing endpoint list. The returned
+// Capability's ReasoningEfforts slice may alias the catalog entry; callers must
+// not mutate it.
 //
 // For OmitTemperature, the catalog and table results are UNIONED (logical OR)
 // rather than the catalog overriding the table. This prevents a catalog
 // regression (e.g. a gpt-6 model listed with SupportsReasoning=false) from
 // reintroducing the temperature 400 error that the table rule protects against.
-// Exported so downstream applications can query capabilities directly.
+// Exported so downstream applications can query capabilities directly. Use
+// CopilotModel.Capability to resolve against the client's cached catalog
+// snapshot instead of supplying one.
 func ResolveCapability(modelID string, catalog []ModelInfo) Capability {
 	return resolveCapability(modelID, catalog)
 }
