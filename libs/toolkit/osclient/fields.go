@@ -62,9 +62,17 @@ func GetMappings(ctx context.Context, client opensearchv4.Client, indices []stri
 // GetFieldCaps returns the field capabilities (`GET /<indices>/_field_caps`).
 // The OpenSearch client maps a 404 response to an empty (non-nil) response, so
 // a missing index yields no fields rather than an error.
+//
+// When fields is empty, it defaults to ["*"] (all fields): the underlying
+// client omits the `fields` query parameter for an empty slice, and the
+// server rejects the request with `400: specified fields can't be null or
+// empty`.
 func GetFieldCaps(ctx context.Context, client opensearchv4.Client, indices, fields []string) (*querydsl.FieldCapsResponse, error) {
 	if client == nil {
 		return nil, errors.New("an OpenSearch client is required to get field capabilities")
+	}
+	if len(fields) == 0 {
+		fields = []string{"*"}
 	}
 	caps, err := client.Search().FieldCaps(ctx, &api.FieldCapsRequest{Indices: indices, Fields: fields})
 	if err != nil {
