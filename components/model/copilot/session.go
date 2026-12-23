@@ -27,9 +27,12 @@ type sessionAutoMode struct {
 
 // sessionResponse is the response from POST /models/session.
 type sessionResponse struct {
-	SelectedModel   string   `json:"selected_model"`
-	SessionToken    string   `json:"session_token"`
-	ExpiresAt       int64    `json:"expires_at"`
+	SelectedModel string `json:"selected_model"`
+	SessionToken  string `json:"session_token"`
+	ExpiresAt     int64  `json:"expires_at"`
+	// AvailableModels is diagnostics-only (logged in tests); it is NEVER used
+	// to reject a model. Server-side available_models rejection is avoided by
+	// not sending model_hints for models that do not need a session (gpt-6*).
 	AvailableModels []string `json:"available_models"`
 }
 
@@ -134,19 +137,30 @@ func doSessionRequest(ctx context.Context, baseURL, copilotToken string, modelHi
 	return &sresp, nil
 }
 
-// needsSessionToken reports whether a model requires a session token. GPT-N
-// (N>=5) models (both /chat/completions and /responses endpoints) need one, as
-// do the declarative-table additions (GPT-6/GPT-5.6, Grok, MAI Code, Kimi,
-// Fusion). Claude and Gemini models work via /chat/completions without a
-// session token; the session endpoint does not currently return Claude/Gemini
-// models in its available_models list.
+// needsSessionToken reports whether a model requires a session token. GPT-5
+// models (both /chat/completions and /responses endpoints) need one, as do the
+// other declarative-table additions (Grok, MAI Code, Kimi, Fusion).
+// GPT-6/GPT-5.6 do not: they are routed to /chat/completions, and requesting a
+// session for them is rejected server-side when the model is absent from
+// available_models (OpenCode v2 parity). Claude and Gemini models work via
+// /chat/completions without a session token; the session endpoint does not
+// currently return Claude/Gemini models in its available_models list.
 func needsSessionToken(modelID string) bool {
 	if modelID == "" {
 		return false
 	}
 	id := strings.ToLower(strings.TrimSpace(modelID))
-	if gptModelNumber(id) >= 5 {
-		return true
+	n := gptModelNumber(id)
+	if n >= 6 {
+		return false // gpt-6+ work on /chat/completions without a session token (OpenCode v2 parity)
+	}
+	if n == 5 {
+		// Pinned table rules win for the gpt-5.x-name exceptions (gpt-5.6*),
+		// which are routed to /chat/completions without a session token.
+		if r, ok := lookupRule(id); ok && r.Pin {
+			return r.NeedsSessionToken
+		}
+		return true // gpt-5.x still need one (responses-only variants exist)
 	}
 	if r, ok := lookupRule(id); ok {
 		return r.NeedsSessionToken
@@ -228,9 +242,10 @@ func (m *CopilotModel) startSessionRefresh(ctx context.Context, sresp *sessionRe
 }
 
 // ensureSessionToken makes sure a session token is available for the model.
-// When the model does not need one or a pre-configured SessionToken exists, it
-// is a no-op. Otherwise it acquires a session token and starts background
-// refresh.
+// When the model does not need one (GPT-6*/GPT-5.6*, Claude, Gemini) or a
+// pre-configured SessionToken exists, it is a no-op. Otherwise it acquires a
+// session token and starts background refresh; a failure to acquire one is a
+// hard error for the models that require it.
 func (m *CopilotModel) ensureSessionToken(ctx context.Context, modelID string) error {
 	if !needsSessionToken(modelID) {
 		return nil

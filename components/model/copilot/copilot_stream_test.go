@@ -4,9 +4,14 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
 )
 
@@ -524,5 +529,116 @@ func compareMsg(t *testing.T, idx int, got, want *schema.Message) {
 		if tc.Index != nil && wtc.Index != nil && *tc.Index != *wtc.Index {
 			t.Errorf("message[%d].ToolCalls[%d].Index = %d, want %d", idx, j, *tc.Index, *wtc.Index)
 		}
+	}
+}
+
+// TestStream_GPT6_ChatCompletionsNoSession covers plan §5.2 item 3: Stream for a
+// gpt-6* model must hit POST /chat/completions, must never call
+// POST /models/session, and must not send a Copilot-Session-Token header.
+func TestStream_GPT6_ChatCompletionsNoSession(t *testing.T) {
+	const token = "test-token"
+	temp := float32(0.7)
+
+	var mu sync.Mutex
+	var paths []string
+	var sessionHeaders []string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths = append(paths, r.URL.Path)
+		mu.Unlock()
+
+		if strings.HasSuffix(r.URL.Path, sessionPath) {
+			http.Error(w, "session endpoint must not be called for gpt-6*", http.StatusInternalServerError)
+			return
+		}
+		if !strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "streaming not supported", http.StatusInternalServerError)
+			return
+		}
+
+		mu.Lock()
+		sessionHeaders = append(sessionHeaders, r.Header.Get("Copilot-Session-Token"))
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		for _, line := range []string{
+			`data: {"choices":[{"delta":{"content":"Hello"}}]}`,
+			`data: {"choices":[{"delta":{"content":" world"}}]}`,
+			`data: {"choices":[{"finish_reason":"stop","delta":{}}]}`,
+			`data: [DONE]`,
+		} {
+			_, _ = fmt.Fprintf(w, "%s\n\n", line)
+			flusher.Flush()
+		}
+	}))
+	defer srv.Close()
+
+	tests := []struct {
+		name     string
+		cfgModel string
+		opts     []model.Option
+	}{
+		{name: "config model", cfgModel: "gpt-6-luna"},
+		{name: "with model option", cfgModel: "gpt-4o", opts: []model.Option{model.WithModel("gpt-6-luna")}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mu.Lock()
+			paths, sessionHeaders = nil, nil
+			mu.Unlock()
+
+			m, err := NewCopilotChatModel(context.Background(), &Config{
+				CopilotToken: token,
+				BaseURL:      srv.URL,
+				Model:        tt.cfgModel,
+				Timeout:      10 * time.Second,
+				Temperature:  &temp,
+			})
+			if err != nil {
+				t.Fatalf("NewCopilotChatModel: %v", err)
+			}
+
+			sr, err := m.Stream(context.Background(), []*schema.Message{{Role: schema.User, Content: "Hi"}}, tt.opts...)
+			if err != nil {
+				t.Fatalf("Stream: %v", err)
+			}
+			defer sr.Close()
+
+			var gotContent string
+			for {
+				msg, err := sr.Recv()
+				if err != nil {
+					break
+				}
+				gotContent += msg.Content
+			}
+			if gotContent != "Hello world" {
+				t.Errorf("content = %q, want %q", gotContent, "Hello world")
+			}
+
+			mu.Lock()
+			gotPaths := append([]string(nil), paths...)
+			gotHeaders := append([]string(nil), sessionHeaders...)
+			mu.Unlock()
+
+			for _, p := range gotPaths {
+				if strings.HasSuffix(p, sessionPath) {
+					t.Errorf("POST %s must not be called for gpt-6-luna (paths: %v)", sessionPath, gotPaths)
+				}
+			}
+			if len(gotPaths) != 1 || !strings.HasSuffix(gotPaths[0], "/chat/completions") {
+				t.Errorf("paths = %v, want exactly one /chat/completions call", gotPaths)
+			}
+			if len(gotHeaders) != 1 || gotHeaders[0] != "" {
+				t.Errorf("Copilot-Session-Token headers = %v, want one empty value", gotHeaders)
+			}
+		})
 	}
 }

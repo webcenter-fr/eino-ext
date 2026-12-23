@@ -40,6 +40,10 @@ type capabilityRule struct {
 	NeedsSessionToken bool
 	ReasoningEfforts  []string
 	Fusion            bool
+	// Pin marks rules whose UsesResponses/NeedsSessionToken must override the
+	// catalog's supported_endpoints (gpt-6*, gpt-5.6*): chat/completions works
+	// for them even when the catalog lists only /responses (OpenCode v2 parity).
+	Pin bool
 }
 
 // knownModelRules is the deterministic fallback for models the catalog does not
@@ -48,11 +52,12 @@ type capabilityRule struct {
 // models are supported by adding a row here rather than by editing scattered
 // regexps.
 var knownModelRules = []capabilityRule{
-	// GPT-6.x — reasoning, /responses, session token.
-	{Prefix: "gpt-6", UsesResponses: true, OmitTemperature: true, NeedsSessionToken: true,
+	// GPT-6.x — chat/completions, no session token (OpenCode v2 parity), reasoning:
+	// omit temperature. Pinned: wins over a catalog that lists only /responses.
+	{Prefix: "gpt-6", UsesResponses: false, OmitTemperature: true, NeedsSessionToken: false, Pin: true,
 		ReasoningEfforts: []string{"minimal", "low", "medium", "high", "xhigh"}},
-	// GPT-5.6 — same, and must not be shadowed by any bare gpt-5 rule.
-	{Prefix: "gpt-5.6", UsesResponses: true, OmitTemperature: true, NeedsSessionToken: true,
+	// GPT-5.6 — same as gpt-6, and must not be shadowed by any bare gpt-5 rule.
+	{Prefix: "gpt-5.6", UsesResponses: false, OmitTemperature: true, NeedsSessionToken: false, Pin: true,
 		ReasoningEfforts: []string{"minimal", "low", "medium", "high", "xhigh"}},
 	// Grok — served only by /responses, but temperature is still accepted.
 	{Prefix: "grok-", UsesResponses: true, OmitTemperature: false, NeedsSessionToken: true,
@@ -103,6 +108,12 @@ func findCatalogModel(modelID string, catalog []ModelInfo) (ModelInfo, bool) {
 // rather than the catalog overriding the table. This prevents a catalog
 // regression (e.g. a gpt-6 model listed with SupportsReasoning=false) from
 // reintroducing the temperature 400 error that the table rule protects against.
+//
+// Pinned table rules (gpt-6*, gpt-5.6*) additionally override the catalog for
+// UsesResponses and NeedsSessionToken: those models always use
+// /chat/completions without a session token, even when the catalog lists only
+// /responses (OpenCode v2 parity).
+//
 // Exported so downstream applications can query capabilities directly. Use
 // CopilotModel.Capability to resolve against the client's cached catalog
 // snapshot instead of supplying one.
@@ -141,18 +152,28 @@ func resolveCapability(modelID string, catalog []ModelInfo) modelCapability {
 	}
 
 	// 2. Declarative table: exact ID first, then first matching prefix.
+	var tableRule *capabilityRule
 	var tableCap *modelCapability
 	if r, ok := lookupRule(id); ok {
+		tableRule = &r
 		c := ruleToCapability(r)
 		tableCap = &c
 	}
 
 	// Union semantics: if both catalog and table have results, merge them.
 	// OmitTemperature is OR'ed (either source saying "omit" wins). Other
-	// fields prefer the catalog (authoritative) when present.
+	// fields prefer the catalog (authoritative) when present — except for
+	// pinned table rules, which win for endpoint routing and session-token
+	// requirement.
 	if catalogCap != nil && tableCap != nil {
 		merged := *catalogCap
 		merged.OmitTemperature = catalogCap.OmitTemperature || tableCap.OmitTemperature
+		if tableRule != nil && tableRule.Pin {
+			// Pinned rules (gpt-6*, gpt-5.6*): table wins over the catalog for
+			// endpoint routing and session-token requirement.
+			merged.UsesResponses = tableCap.UsesResponses
+			merged.NeedsSessionToken = tableCap.NeedsSessionToken
+		}
 		if len(merged.ReasoningEfforts) == 0 {
 			merged.ReasoningEfforts = tableCap.ReasoningEfforts
 		}

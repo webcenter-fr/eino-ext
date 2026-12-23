@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
 )
 
@@ -610,11 +611,12 @@ func TestUseResponsesAPI(t *testing.T) {
 		{model: "gpt-5.1-codex", forceChatCompletions: false, want: true},
 		{model: "gpt-5.4-mini", forceChatCompletions: false, want: true},
 		{model: "gpt-5.4-nano", forceChatCompletions: false, want: true},
-		{model: "gpt-6", forceChatCompletions: false, want: true},
-		{model: "gpt-6.1", forceChatCompletions: false, want: true},
-		{model: "gpt-6-sol", forceChatCompletions: false, want: true},
-		{model: "gpt-5.6-luna", forceChatCompletions: false, want: true},
-		{model: "gpt-55", forceChatCompletions: false, want: true},
+		// GPT-6.x / GPT-5.6 → /chat/completions (pinned; OpenCode v2 parity).
+		{model: "gpt-6", forceChatCompletions: false, want: false},
+		{model: "gpt-6.1", forceChatCompletions: false, want: false},
+		{model: "gpt-6-sol", forceChatCompletions: false, want: false},
+		{model: "gpt-5.6-luna", forceChatCompletions: false, want: false},
+		{model: "gpt-55", forceChatCompletions: false, want: false},
 		// Grok is Responses-only.
 		{model: "grok-4.7", forceChatCompletions: false, want: true},
 		// gpt-5-mini and gpt-5.4-nano variants → /chat/completions (API rejects on /responses)
@@ -677,16 +679,17 @@ func TestWouldUseResponses(t *testing.T) {
 		{model: "gpt-5-chat-latest", want: true},
 		{model: "gpt-5.1-codex", want: true},
 		{model: "gpt-5.4-mini", want: true},
-		{model: "gpt-6", want: true},
-		{model: "gpt-6.1", want: true},
-		{model: "gpt-55", want: true},
+		{model: "gpt-55", want: false},
 		{model: "gpt-5-dashed", want: true},
 		// Grok — Responses-only.
 		{model: "grok-4.7", want: true},
 		{model: "grok-4.5", want: true},
-		// GPT-6.x — Responses.
-		{model: "gpt-6-sol", want: true},
-		{model: "gpt-6.1-sol", want: true},
+		// GPT-6.x — chat/completions (N>=6; OpenCode v2 parity).
+		{model: "gpt-6", want: false},
+		{model: "gpt-6.1", want: false},
+		{model: "gpt-6-sol", want: false},
+		{model: "gpt-6.1-sol", want: false},
+		{model: "gpt-6-luna", want: false},
 		// Fusion is served by the /auto flow, never chat/responses.
 		{model: "fusion", want: false},
 		// gpt-5-mini variants → false (prefer /chat/completions)
@@ -910,11 +913,18 @@ func TestNeedsSessionToken(t *testing.T) {
 		{model: "gpt-5.4-mini", want: true},
 		{model: "gpt-5.5", want: true},
 		{model: "gpt-5.4", want: true},
-		// GPT-6.x / GPT-5.6 need session tokens (numeric regexp + table).
-		{model: "gpt-6-astra", want: true},
-		{model: "gpt-6-sol", want: true},
-		{model: "gpt-6.1-sol", want: true},
-		{model: "gpt-5.6-luna", want: true},
+		// GPT-6.x / GPT-5.6 do NOT need session tokens: they are routed to
+		// /chat/completions (OpenCode v2 parity).
+		{model: "gpt-6-astra", want: false},
+		{model: "gpt-6-sol", want: false},
+		{model: "gpt-6.1-sol", want: false},
+		{model: "gpt-6-luna", want: false},
+		{model: "gpt-6", want: false},
+		{model: "GPT-6-LUNA", want: false},
+		{model: " gpt-6-sol ", want: false},
+		{model: "gpt-5.6-luna", want: false},
+		// Hypothetical gpt-7 family: also chat, no session token.
+		{model: "gpt-7-preview", want: false},
 		// Grok needs a session token (table).
 		{model: "grok-4.7", want: true},
 		// MAI Code / Kimi need session tokens (table).
@@ -1192,4 +1202,118 @@ func imageOnlyMessage(img *schema.MessageInputImage) []*schema.Message {
 			{Type: schema.ChatMessagePartTypeImageURL, Image: img},
 		},
 	}}
+}
+
+// TestGenerate_GPT6Luna_ChatCompletionsNoSession covers plan §5.2 item 2:
+// Generate for a gpt-6* model must hit POST /chat/completions, must never call
+// POST /models/session, must not send a Copilot-Session-Token header, and must
+// omit temperature from the body.
+func TestGenerate_GPT6Luna_ChatCompletionsNoSession(t *testing.T) {
+	const token = "test-token"
+	temp := float32(0.7)
+
+	var mu sync.Mutex
+	var paths []string
+	var chatBodies []map[string]any
+	var sessionHeaders []string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths = append(paths, r.URL.Path)
+		mu.Unlock()
+
+		if strings.HasSuffix(r.URL.Path, sessionPath) {
+			http.Error(w, "session endpoint must not be called for gpt-6*", http.StatusInternalServerError)
+			return
+		}
+		if !strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		chatBodies = append(chatBodies, body)
+		sessionHeaders = append(sessionHeaders, r.Header.Get("Copilot-Session-Token"))
+		mu.Unlock()
+
+		_ = json.NewEncoder(w).Encode(copilotChatResponse{
+			ID:     "chatcmpl-1",
+			Object: "chat.completion",
+			Model:  "gpt-6-luna",
+			Choices: []copilotChatChoice{{
+				Index:        0,
+				Message:      copilotMessage{Role: "assistant", Content: "hi from gpt-6"},
+				FinishReason: "stop",
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	reset := func() {
+		mu.Lock()
+		paths, chatBodies, sessionHeaders = nil, nil, nil
+		mu.Unlock()
+	}
+
+	tests := []struct {
+		name     string
+		cfgModel string
+		opts     []model.Option
+	}{
+		{name: "config model", cfgModel: "gpt-6-luna"},
+		{name: "with model option", cfgModel: "gpt-4o", opts: []model.Option{model.WithModel("gpt-6-luna")}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reset()
+
+			m, err := NewCopilotChatModel(context.Background(), &Config{
+				CopilotToken: token,
+				BaseURL:      srv.URL,
+				Model:        tt.cfgModel,
+				Timeout:      10 * time.Second,
+				Temperature:  &temp,
+			})
+			if err != nil {
+				t.Fatalf("NewCopilotChatModel: %v", err)
+			}
+
+			msg, err := m.Generate(context.Background(), []*schema.Message{{Role: schema.User, Content: "Hi"}}, tt.opts...)
+			if err != nil {
+				t.Fatalf("Generate: %v", err)
+			}
+			if msg.Content != "hi from gpt-6" {
+				t.Errorf("content = %q, want %q", msg.Content, "hi from gpt-6")
+			}
+
+			mu.Lock()
+			gotPaths := append([]string(nil), paths...)
+			gotBodies := append([]map[string]any(nil), chatBodies...)
+			gotHeaders := append([]string(nil), sessionHeaders...)
+			mu.Unlock()
+
+			for _, p := range gotPaths {
+				if strings.HasSuffix(p, sessionPath) {
+					t.Errorf("POST %s must not be called for gpt-6-luna (paths: %v)", sessionPath, gotPaths)
+				}
+			}
+			if len(gotPaths) != 1 || !strings.HasSuffix(gotPaths[0], "/chat/completions") {
+				t.Errorf("paths = %v, want exactly one /chat/completions call", gotPaths)
+			}
+			if len(gotBodies) != 1 {
+				t.Fatalf("chat bodies = %d, want 1", len(gotBodies))
+			}
+			if got := gotBodies[0]["model"]; got != "gpt-6-luna" {
+				t.Errorf("body model = %v, want gpt-6-luna", got)
+			}
+			if _, ok := gotBodies[0]["temperature"]; ok {
+				t.Errorf("gpt-6-luna body must omit temperature, got %v", gotBodies[0])
+			}
+			if got := gotHeaders[0]; got != "" {
+				t.Errorf("Copilot-Session-Token = %q, want empty", got)
+			}
+		})
+	}
 }

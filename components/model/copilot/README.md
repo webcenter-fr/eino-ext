@@ -238,7 +238,7 @@ Every request to the Copilot API includes these headers:
 |--------|-------|---------|
 | `Authorization` | `Bearer {token}` | OAuth authentication |
 | `Copilot-Integration-Id` | `copilot-developer-cli` | Required for full model catalog (32 models) |
-| `Copilot-Session-Token` | JWT from `/models/session` | Required for GPT-5+/GPT-6, Grok, MAI Code, Kimi, and Fusion (Claude/Gemini do not need one) |
+| `Copilot-Session-Token` | JWT from `/models/session` | Required for GPT-5, Grok, MAI Code, Kimi, and Fusion — **not** required for GPT-6/GPT-5.6, Claude, or Gemini |
 | `User-Agent` | `copilot/1.0.70 ...` | Required by Copilot API |
 | `Editor-Version` | `copilot/1.0.70` | Required by Copilot API |
 | `Openai-Intent` | `conversation-agent` | Required by Copilot API |
@@ -250,10 +250,13 @@ Every request to the Copilot API includes these headers:
 
 ## Model session token flow
 
-GPT-5+/GPT-6, Grok, MAI Code, Kimi, and Fusion models require a **model session
-token**. Claude and Gemini models work via `/chat/completions` without one (the
-session endpoint does not currently return Claude/Gemini models in its
-`available_models` list). The flow is:
+GPT-5, Grok, MAI Code, Kimi, and Fusion models require a **model session
+token**. GPT-6/GPT-5.6 models are **exempt**: they are routed to
+`/chat/completions` and no session is requested for them, which is why they work
+even when the server-side `available_models` list omits them (open a session for
+such a model and the API rejects the request with "Requested model not available
+for session"). Claude and Gemini models also work via `/chat/completions`
+without one. The flow, for the families that need it, is:
 
 1. `POST /models/session` with body `{"auto_mode":{"model_hints":["<modelId>"]}}`
 2. Response: `{session_token (JWT), expires_at, selected_model, available_models}`
@@ -262,6 +265,11 @@ session endpoint does not currently return Claude/Gemini models in its
 
 The session token is acquired automatically on the first call for a premium
 model. Set `Config.SessionToken` to provide a pre-obtained token.
+
+`sessionResponse.AvailableModels` is **diagnostics-only** (logged by tests): it
+is never used to reject a model locally. Server-side `available_models`
+rejection is avoided by simply not sending `model_hints` for models that need no
+session (GPT-6*).
 
 ## Temperature rules
 
@@ -288,16 +296,23 @@ cached) and, failing that, a declarative fallback table + model-ID heuristic:
 
 | Condition | Endpoint |
 |---|---|
-| GPT-5/GPT-6/GPT-5.6-class models with `/responses` in `supported_endpoints` | `/responses` (with `input` body) |
+| **GPT-6 / GPT-5.6 (`gpt-6*`, `gpt-5.6*`)** | **`/chat/completions`** — pinned: wins over the catalog even when it lists only `/responses` (OpenCode v2 parity) |
+| GPT-5-class models with `/responses` in `supported_endpoints` | `/responses` (with `input` body) |
 | Grok (`grok-*`) | `/responses` (Responses-only) |
 | Models with `/chat/completions` in `supported_endpoints` | `/chat/completions` (with `messages` body) |
 | `gpt-5.4-nano`, `gpt-5.4-mini`, `gpt-5.5` | `/responses` (only endpoint listed) |
 | Copilot Fusion (`fusion`) | **auto routing** via `POST /auto` (never `/chat/completions` or `/responses` directly) |
 
+Routing is deterministic: there is no per-call fallback between
+`/chat/completions` and `/responses`. GPT-6* always uses `/chat/completions`; if
+the API rejects it there, the existing "model not available" retry logic in
+`sendChatRequest` applies and the error is then returned.
+
 `ForceChatCompletions` overrides routing to `/chat/completions`, but **never**
 for a model the catalog shows as Responses-only (no `/chat/completions` in
 `supported_endpoints`): such a model stays on `/responses` and a warning is
-logged, so forcing it can never produce a 400.
+logged, so forcing it can never produce a 400. Pinned GPT-6*/GPT-5.6* rules
+already resolve to `/chat/completions`, so the flag is a no-op for them.
 
 ## Reasoning effort
 
@@ -449,6 +464,9 @@ sent as `input_image.file_id` and never fetched, downloaded or resolved locally.
   `copilot: image FileID requires the /responses endpoint; use URL or Base64Data with /chat/completions`
   before any HTTP request is made. An empty `FileID` fails with
   `copilot: image FileID must not be empty`.
+- **GPT-6*/GPT-5.6* are chat-routed**, so a `FileID`-only image is rejected for
+  them with the same error (use `URL`/`Base64Data`, or a `/responses`-routed
+  model such as `gpt-5.5`).
 
 ## Token usage and prompt caching
 
@@ -529,7 +547,7 @@ Tests cover:
 - Temperature matrix across model families
 - Reasoning effort values
 - Streaming for reasoning and standard models
-- Endpoint routing (gpt-5.4-nano → /responses, gpt-4.1 → /chat/completions, grok-4.7/gpt-6-sol → /responses)
+- Endpoint routing (gpt-5.4-nano → /responses, gpt-4.1 → /chat/completions, grok-4.7 → /responses, gpt-6-sol → /chat/completions with no session token)
 - Disabled model handling (skipped until enablement lands)
 - Auto-detect base URL acceptance tests (require `GITHUB_TOKEN`; skipped for `github_pat_`)
 - Direct-bearer free-tier tests (require `COPILOT_FREE_TIER=1` + `github_pat_` token)
@@ -667,10 +685,13 @@ The returned `ModelInfo` includes:
 - `ModelPickerEnabled` (whether the model in the picker)
 
 The catalog now includes the new families (`gpt-6-*` / `gpt-5.6-*`, `grok-*`,
-`mai-code-*`, `kimi-*`, and `fusion`) and is **authoritative**: when cached, it
-drives endpoint routing, temperature omission, session-token acquisition, and
-reasoning-effort validation. Without a cache, a declarative fallback table plus
-a legacy model-ID heuristic are used (see `model_capabilities.go`).
+`mai-code-*`, `kimi-*`, and `fusion`) and is **authoritative** for endpoint
+routing, temperature omission, session-token acquisition, and reasoning-effort
+validation — with one exception: the pinned `gpt-6*`/`gpt-5.6*` fallback rules
+win over the catalog's `supported_endpoints` and always route to
+`/chat/completions` without a session token. Without a cache, the declarative
+fallback table plus a legacy model-ID heuristic are used (see
+`model_capabilities.go`).
 
 All models are returned (including disabled and non-picker models). Filter
 by `State` or `ModelPickerEnabled` in your own code as needed.

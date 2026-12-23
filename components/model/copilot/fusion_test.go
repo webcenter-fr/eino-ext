@@ -50,9 +50,11 @@ func TestFusionTierValidation(t *testing.T) {
 }
 
 // TestResolveFusionAuto drives the full Fusion flow against a mock /auto and
-// /responses server: it asserts the tier→autoTier mapping, that the request
-// carries fusion:true, and that the selected model + session token propagate to
-// the subsequent inference call.
+// /chat/completions server: it asserts the tier→autoTier mapping, that the
+// request carries fusion:true, and that the selected model + session token
+// propagate to the subsequent inference call. The Fusion flow selects a gpt-6*
+// model, which is pinned to /chat/completions (OpenCode v2 parity); the
+// propagated session token is sent as a harmless header.
 func TestResolveFusionAuto(t *testing.T) {
 	tests := []struct {
 		tier     FusionTier
@@ -71,7 +73,7 @@ func TestResolveFusionAuto(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			var gotTier string
 			var gotFusion bool
-			var gotSessionToken, gotResponsesModel string
+			var gotSessionToken, gotChatModel string
 
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch {
@@ -85,19 +87,16 @@ func TestResolveFusionAuto(t *testing.T) {
 						SessionToken:  "fusion-jwt",
 						ExpiresAt:     time.Now().Add(time.Hour).Unix(),
 					})
-				case strings.HasSuffix(r.URL.Path, "/responses"):
+				case strings.HasSuffix(r.URL.Path, "/chat/completions"):
 					gotSessionToken = r.Header.Get("Copilot-Session-Token")
-					var body responsesRequest
+					var body copilotChatRequest
 					_ = json.NewDecoder(r.Body).Decode(&body)
-					gotResponsesModel = body.Model
-					_ = json.NewEncoder(w).Encode(responsesResponse{
-						ID:    "resp-1",
-						Model: body.Model,
-						Output: []responsesOutputItem{{
-							Type:    "message",
-							Role:    "assistant",
-							Content: []responsesContentPart{{Type: "output_text", Text: "hi"}},
-						}},
+					gotChatModel = body.Model
+					_ = json.NewEncoder(w).Encode(copilotChatResponse{
+						ID:      "chatcmpl-1",
+						Object:  "chat.completion",
+						Model:   body.Model,
+						Choices: []copilotChatChoice{{Index: 0, Message: copilotMessage{Role: "assistant", Content: "hi"}}},
 					})
 				default:
 					http.Error(w, "not found", http.StatusNotFound)
@@ -126,8 +125,8 @@ func TestResolveFusionAuto(t *testing.T) {
 			if !gotFusion {
 				t.Error("expected fusion:true in /auto body")
 			}
-			if gotResponsesModel != "gpt-6-sol" {
-				t.Errorf("responses model = %q, want gpt-6-sol", gotResponsesModel)
+			if gotChatModel != "gpt-6-sol" {
+				t.Errorf("chat model = %q, want gpt-6-sol", gotChatModel)
 			}
 			if gotSessionToken != "fusion-jwt" {
 				t.Errorf("Copilot-Session-Token = %q, want fusion-jwt", gotSessionToken)

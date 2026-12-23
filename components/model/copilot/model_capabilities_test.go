@@ -2,11 +2,13 @@ package copilot
 
 import (
 	"encoding/json"
+	"io"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/cloudwego/eino/schema"
+	"github.com/sirupsen/logrus"
 )
 
 // fakeCatalog returns a /models catalog snapshot covering the new model
@@ -45,20 +47,21 @@ func TestResolveCapability_NoCatalog(t *testing.T) {
 		model string
 		want  modelCapability
 	}{
-		// GPT-6.x / GPT-5.6 — reasoning, responses, session token (table).
-		{"gpt-6-sol", modelCapability{UsesResponses: true, OmitTemperature: true, NeedsSessionToken: true}},
-		{"gpt-6-astra", modelCapability{UsesResponses: true, OmitTemperature: true, NeedsSessionToken: true}},
-		{"gpt-6-luna", modelCapability{UsesResponses: true, OmitTemperature: true, NeedsSessionToken: true}},
-		{"gpt-6.1-sol", modelCapability{UsesResponses: true, OmitTemperature: true, NeedsSessionToken: true}},
-		{"gpt-6.1-terra", modelCapability{UsesResponses: true, OmitTemperature: true, NeedsSessionToken: true}},
-		{"gpt-6.2-astra", modelCapability{UsesResponses: true, OmitTemperature: true, NeedsSessionToken: true}},
-		{"gpt-6.2-sol", modelCapability{UsesResponses: true, OmitTemperature: true, NeedsSessionToken: true}},
-		{"gpt-5.6-luna", modelCapability{UsesResponses: true, OmitTemperature: true, NeedsSessionToken: true}},
-		{"gpt-5.6-sol", modelCapability{UsesResponses: true, OmitTemperature: true, NeedsSessionToken: true}},
-		{"gpt-5.6-terra", modelCapability{UsesResponses: true, OmitTemperature: true, NeedsSessionToken: true}},
+		// GPT-6.x / GPT-5.6 — chat/completions, no session token, omit
+		// temperature (pinned table rules).
+		{"gpt-6-sol", modelCapability{OmitTemperature: true}},
+		{"gpt-6-astra", modelCapability{OmitTemperature: true}},
+		{"gpt-6-luna", modelCapability{OmitTemperature: true}},
+		{"gpt-6.1-sol", modelCapability{OmitTemperature: true}},
+		{"gpt-6.1-terra", modelCapability{OmitTemperature: true}},
+		{"gpt-6.2-astra", modelCapability{OmitTemperature: true}},
+		{"gpt-6.2-sol", modelCapability{OmitTemperature: true}},
+		{"gpt-5.6-luna", modelCapability{OmitTemperature: true}},
+		{"gpt-5.6-sol", modelCapability{OmitTemperature: true}},
+		{"gpt-5.6-terra", modelCapability{OmitTemperature: true}},
 		// Case/trim variants.
-		{"GPT-6-SOL", modelCapability{UsesResponses: true, OmitTemperature: true, NeedsSessionToken: true}},
-		{" gpt-6-sol ", modelCapability{UsesResponses: true, OmitTemperature: true, NeedsSessionToken: true}},
+		{"GPT-6-SOL", modelCapability{OmitTemperature: true}},
+		{" gpt-6-sol ", modelCapability{OmitTemperature: true}},
 		// Grok — responses-only, temperature kept (table).
 		{"grok-4.5", modelCapability{UsesResponses: true, OmitTemperature: false, NeedsSessionToken: true}},
 		{"grok-4.6", modelCapability{UsesResponses: true, OmitTemperature: false, NeedsSessionToken: true}},
@@ -108,8 +111,10 @@ func TestResolveCapability_WithCatalog(t *testing.T) {
 		model string
 		want  modelCapability
 	}{
-		// Catalog is authoritative: gpt-6-sol lists /responses + reasoning.
-		{"gpt-6-sol", modelCapability{UsesResponses: true, OmitTemperature: true, NeedsSessionToken: true}},
+		// Pinned table rule wins: gpt-6-sol lists only /responses in the
+		// catalog, but gpt-6* is pinned to /chat/completions with no session
+		// token (OpenCode v2 parity).
+		{"gpt-6-sol", modelCapability{OmitTemperature: true}},
 		// Grok in the catalog is reasoning, but temperature is still accepted:
 		// the catalog path keeps temperature, consistent with the table.
 		{"grok-4.7", modelCapability{UsesResponses: true, OmitTemperature: false, NeedsSessionToken: true}},
@@ -136,13 +141,13 @@ func TestResolveCapability_CatalogMissingEndpoints(t *testing.T) {
 	// preference": resolveCapability must fall through to the table.
 	cat := []ModelInfo{{ID: "gpt-6-sol", SupportsReasoning: true}}
 	assertCapability(t, resolveCapability("gpt-6-sol", cat),
-		modelCapability{UsesResponses: true, OmitTemperature: true, NeedsSessionToken: true})
+		modelCapability{OmitTemperature: true})
 }
 
 func TestResolveCapability_CaseInsensitiveCatalog(t *testing.T) {
 	cat := []ModelInfo{{ID: "GPT-6-SOL", SupportedEndpoints: []string{"/responses"}, SupportsReasoning: true}}
 	assertCapability(t, resolveCapability("gpt-6-sol", cat),
-		modelCapability{UsesResponses: true, OmitTemperature: true, NeedsSessionToken: true})
+		modelCapability{OmitTemperature: true})
 }
 
 func TestCatalogHasChatCompletions(t *testing.T) {
@@ -216,6 +221,15 @@ func TestTemperatureOmittedInMarshalledBody(t *testing.T) {
 		t.Errorf("gpt-6-sol chat body must omit temperature, got %s", b)
 	}
 
+	// Reasoning model (gpt-6-luna, pinned to chat): temperature omitted.
+	req, err = newModel("gpt-6-luna").buildChatRequest(in, false)
+	if err != nil {
+		t.Fatalf("buildChatRequest gpt-6-luna: %v", err)
+	}
+	if b, _ := json.Marshal(req); strings.Contains(string(b), `"temperature"`) {
+		t.Errorf("gpt-6-luna chat body must omit temperature, got %s", b)
+	}
+
 	// Non-reasoning model (gpt-4o): temperature kept.
 	req, err = newModel("gpt-4o").buildChatRequest(in, false)
 	if err != nil {
@@ -257,14 +271,20 @@ func TestResolveCapability_Exported(t *testing.T) {
 	if got.SupportsTemperature() {
 		t.Error("expected SupportsTemperature()=false for gpt-6-luna")
 	}
-	if !got.UsesResponses {
-		t.Error("expected UsesResponses=true for gpt-6-luna")
+	if got.UsesResponses {
+		t.Error("expected UsesResponses=false for gpt-6-luna (pin overrides catalog)")
+	}
+	if got.NeedsSessionToken {
+		t.Error("expected NeedsSessionToken=false for gpt-6-luna (pin overrides catalog)")
 	}
 
 	// Without catalog, the table rule still applies.
 	got = ResolveCapability("gpt-6-luna", nil)
 	if !got.OmitTemperature {
 		t.Error("expected OmitTemperature=true for gpt-6-luna (table fallback)")
+	}
+	if got.UsesResponses || got.NeedsSessionToken {
+		t.Errorf("expected chat/no-session for gpt-6-luna (table fallback), got %+v", got)
 	}
 }
 
@@ -284,6 +304,13 @@ func TestResolveCapability_UnionSemantics(t *testing.T) {
 	got := ResolveCapability("gpt-6-luna", cat)
 	if !got.OmitTemperature {
 		t.Error("union semantics: table OmitTemperature=true must win over catalog OmitTemperature=false for gpt-6-luna")
+	}
+	// The pin also overrides the catalog's /responses-only endpoint list.
+	if got.UsesResponses {
+		t.Error("pin: table UsesResponses=false must win over the catalog's /responses for gpt-6-luna")
+	}
+	if got.NeedsSessionToken {
+		t.Error("pin: table NeedsSessionToken=false must win for gpt-6-luna")
 	}
 
 	// Conversely, when the catalog says reasoning=true but the model is grok
@@ -310,5 +337,98 @@ func TestCapability_SupportsTemperature(t *testing.T) {
 	c2 := Capability{OmitTemperature: false}
 	if !c2.SupportsTemperature() {
 		t.Error("OmitTemperature=false → SupportsTemperature() must be true")
+	}
+}
+
+// TestResolveCapability_GPT6PinnedOverCatalog covers plan §5.2 item 1: the
+// pinned gpt-6* table rule must override the catalog for endpoint routing and
+// session-token requirement, whatever supported_endpoints the catalog lists.
+func TestResolveCapability_GPT6PinnedOverCatalog(t *testing.T) {
+	tests := []struct {
+		name    string
+		catalog []ModelInfo
+	}{
+		{
+			name: "responses-only catalog",
+			catalog: []ModelInfo{{
+				ID:                 "gpt-6-luna",
+				SupportedEndpoints: []string{"/responses"},
+				SupportsReasoning:  true,
+			}},
+		},
+		{
+			name: "both endpoints in catalog",
+			catalog: []ModelInfo{{
+				ID:                 "gpt-6-luna",
+				SupportedEndpoints: []string{"/responses", "/chat/completions"},
+				SupportsReasoning:  true,
+			}},
+		},
+		{
+			name:    "no catalog",
+			catalog: nil,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assertCapability(t, resolveCapability("gpt-6-luna", tt.catalog),
+				modelCapability{OmitTemperature: true})
+		})
+	}
+
+	// The pin also applies to the gpt-5.6 prefix, which would otherwise be
+	// shadowed by the N==5 heuristics.
+	got := resolveCapability("gpt-5.6-luna", []ModelInfo{{
+		ID:                 "gpt-5.6-luna",
+		SupportedEndpoints: []string{"/responses"},
+		SupportsReasoning:  true,
+	}})
+	assertCapability(t, got, modelCapability{OmitTemperature: true})
+}
+
+// TestUseResponsesAPI_GPT6 covers plan §5.2 item 4: gpt-6* never routes to
+// /responses, even when the cached catalog says /responses only, while gpt-5.x
+// keeps its responses routing (regression guard).
+func TestUseResponsesAPI_GPT6(t *testing.T) {
+	newModel := func(force bool) *CopilotModel {
+		l := logrus.New()
+		l.SetOutput(io.Discard)
+		return &CopilotModel{
+			cfg:      &Config{Model: "gpt-6-luna", ForceChatCompletions: force},
+			modelsMu: &sync.RWMutex{},
+			logger:   logrus.NewEntry(l),
+		}
+	}
+
+	// Empty cache → pinned table rule → /chat/completions.
+	if got := newModel(false).useResponsesAPI("gpt-6-luna"); got {
+		t.Error("useResponsesAPI(gpt-6-luna) with empty cache = true, want false")
+	}
+
+	// /responses-only catalog entry → the pin still wins.
+	m := newModel(false)
+	m.setModelsCache([]ModelInfo{{ID: "gpt-6-luna", SupportedEndpoints: []string{"/responses"}}})
+	if got := m.useResponsesAPI("gpt-6-luna"); got {
+		t.Error("useResponsesAPI(gpt-6-luna) with /responses-only catalog = true, want false (pin)")
+	}
+
+	// Catalog listing both endpoints → the pin still wins.
+	m.setModelsCache([]ModelInfo{{ID: "gpt-6-luna", SupportedEndpoints: []string{"/responses", "/chat/completions"}}})
+	if got := m.useResponsesAPI("gpt-6-luna"); got {
+		t.Error("useResponsesAPI(gpt-6-luna) with both endpoints = true, want false (pin)")
+	}
+
+	// Regression guard: gpt-5.4-nano is Responses-only and must stay there.
+	m557 := newModel(false)
+	m557.setModelsCache([]ModelInfo{{ID: "gpt-5.4-nano", SupportedEndpoints: []string{"/responses"}}})
+	if got := m557.useResponsesAPI("gpt-5.4-nano"); !got {
+		t.Error("useResponsesAPI(gpt-5.4-nano) with /responses-only catalog = false, want true")
+	}
+
+	// ForceChatCompletions + a catalog-known chat model → /chat/completions.
+	mForce := newModel(true)
+	mForce.setModelsCache([]ModelInfo{{ID: "gpt-5", SupportedEndpoints: []string{"/chat/completions"}}})
+	if got := mForce.useResponsesAPI("gpt-5"); got {
+		t.Error("useResponsesAPI(gpt-5) with ForceChatCompletions = true, want false")
 	}
 }
