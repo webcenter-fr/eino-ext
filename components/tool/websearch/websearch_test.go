@@ -304,7 +304,7 @@ func (s *WebSearchTestSuite) TestSSRFSafeDialer() {
 			_, err := ssrfSafeDialer(context.Background(), "tcp", tt.addr)
 			if tt.wantErr {
 				assert.Error(s.T(), err)
-				assert.Contains(s.T(), err.Error(), "blocked access to private IP address")
+				assert.Contains(s.T(), err.Error(), "blocked access to")
 			} else {
 				assert.NoError(s.T(), err)
 			}

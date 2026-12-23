@@ -289,8 +289,24 @@ fetchTool, err := websearch.NewWebFetchTool(ctx, &cfg)
 
 ## Security
 
-- URLs must use `http` or `https` scheme only
-- URLs with embedded credentials are rejected
-- All hostnames are resolved and checked against private/routed IP ranges
-  before connecting
-- Response bodies are bounded by `MaxBodySize` to prevent memory exhaustion
+- URLs must use `http` or `https` scheme only.
+- URLs with embedded credentials are rejected.
+- All hostnames are resolved and every answer is checked against the shared
+  blocked ranges (`egress.IsBlockedIP`: RFC1918, loopback, link-local incl.
+  `169.254.169.254`, IPv6 ULA/link-local, CGNAT, unspecified, other reserved
+  blocks) **before** connecting. Any blocked answer fails closed.
+- **Dial-the-validated-IP.** The transport's `DialContext` resolves again and
+  dials the pinned, validated address, so a DNS-rebinding server cannot move the
+  connection into the local network between the pre-flight check and the dial.
+- Redirects are revalidated on every hop (max 10): scheme, host and resolved IP.
+- **Proxy policy.** An environment `HTTP(S)_PROXY` resolves the destination
+  itself and defeats both checks, so with SSRF protection on a configured proxy
+  is refused unless you set `Config.AllowProxy = true`. Only do that when the
+  proxy enforces egress (`libs/toolkit/egress`).
+- Response bodies are bounded by `MaxBodySize` to prevent memory exhaustion.
+- `Config.HTTPClient` (bring your own transport) and `Config.SkipSSRFCheck`
+  bypass these checks — with a custom client your transport owns SSRF
+  protection; `SkipSSRFCheck` is for tests only.
+- Host responsibilities: keep `SkipSSRFCheck` off in production, point
+  `Config.Resolver` at the resolver that reflects your network topology, and do
+  not combine an untrusted proxy with `AllowProxy`.

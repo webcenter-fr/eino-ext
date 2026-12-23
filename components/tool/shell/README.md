@@ -516,9 +516,23 @@ silently — it returns the captured bytes with `ErrOutputLimit` instead.
 
 ## Security
 
+- **Conditional gate.** Every model call is classified by
+  `safety.ClassifyCommand`: provably read-only commands (`ls`, `cat`, `grep`,
+  `tree`, `find` without `-delete`, `sed` without `-i`, read-only `git`, …) run
+  without any gate; everything else requires `dryRun` → `confirmed` →
+  `Config.ExecutionAuthorizer` (fail closed when it is nil). The dry-run preview
+  reports `"class": "safe" | "gated"` and `confirmationRequired`.
+  `Invoke`/`InvokeAsStream` order: validate → `CheckBlocklist` → classifier/gate
+  → dry-run → backend, so an unauthorized call never reaches Kubernetes or
+  Dagger.
 - Command blocklist (defaults **plus** `Config.Blocklist`) is enforced on
   `Invoke`, `InvokeAsStream`, and `RawExec`. It is defense-in-depth, not a
-  sandbox boundary.
+  sandbox boundary, and it is **not** the authorization boundary — the
+  classifier + `ExecutionAuthorizer` are.
+- `RawExec` is a compositor primitive, never an LLM tool: it applies the
+  blocklist but **no** classification, **no** gate and **no** redaction. Any
+  caller that feeds it model-derived argv MUST apply
+  `safety.GateExecution` itself (see `components/tool/pipe`).
 - Kubernetes: fixed target, fail-closed security preflight, read-only rootfs,
   no token, no secrets, no hostPath; the only writable paths are the shared
   workspace and the sidecar's own scratch volume.
@@ -535,9 +549,14 @@ silently — it returns the captured bytes with `ErrOutputLimit` instead.
 - Workspace files are untrusted data: the tool never sources, imports, or
   executes a workspace file. A hostile workspace cannot change what runs; only
   the explicit argv runs.
-- `shell_exec` is not a write tool (`WriteToolNames()` returns nil): the
-  narrowly targeted sandbox is the mutation boundary. No model-directed exec in
-  the agent container, the host, or an arbitrary production Pod is exposed.
+- `shell_exec` is not a write tool (`WriteToolNames()` returns nil): it gates
+  itself per call (see above), and the narrowly targeted sandbox is the mutation
+  boundary. No model-directed exec in the agent container, the host, or an
+  arbitrary production Pod is exposed.
+- **Host responsibilities.** Wire `Config.ExecutionAuthorizer` (a nil authorizer
+  means "dry-run only"), bind an approval to the `shell_exec` args hash + call ID
+  with a short TTL, and audit denials. Approvals must never be derived from the
+  arguments — that is the model's input.
 
 ## Profiles and factories
 

@@ -3,7 +3,6 @@ package alertmanager
 import (
 	"context"
 	"crypto/tls"
-	"encoding/base64"
 	"net/http"
 	"net/url"
 	"strings"
@@ -16,6 +15,7 @@ import (
 	"github.com/prometheus/alertmanager/api/v2/client"
 	"github.com/prometheus/alertmanager/api/v2/client/alert"
 	"github.com/prometheus/alertmanager/api/v2/models"
+	"github.com/webcenter-fr/eino-ext/libs/toolkit/redact"
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/validate"
 )
 
@@ -35,42 +35,30 @@ const amMaxErrorBodyLen = 512
 
 // buildRedactSecrets returns the list of secret-bearing strings that must be
 // stripped from non-2xx response bodies before they are surfaced in error
-// messages. It covers the raw bearer token, the raw password, the raw
-// username, and — when basic auth is configured — the base64-encoded
-// "username:password" pair and its "Basic <encoded>" header form. This
-// defends against a server or proxy that echoes request headers in error
-// responses (CWE-532 / CWE-200).
+// messages. It is a thin wrapper over redact.CredentialLiterals, which covers
+// the raw bearer token, the raw password, the raw username, and — when basic
+// auth is configured — the base64-encoded "username:password" pair and its
+// "Basic <encoded>" header form (CWE-532 / CWE-200).
 func buildRedactSecrets(username, password, bearerToken string) []string {
-	secrets := make([]string, 0, 6)
-	if bearerToken != "" {
-		secrets = append(secrets, bearerToken, "Bearer "+bearerToken)
-	}
-	if password != "" {
-		secrets = append(secrets, password)
-	}
-	if username != "" {
-		secrets = append(secrets, username)
-	}
-	if username != "" || password != "" {
-		encoded := base64.StdEncoding.EncodeToString([]byte(username + ":" + password))
-		secrets = append(secrets, encoded, "Basic "+encoded)
-	}
-	return secrets
+	return redact.CredentialLiterals(username, password, bearerToken)
 }
 
-// redactSecret replaces every occurrence of each configured secret value in s
-// with "[REDACTED]". It is applied to non-2xx response bodies before they are
-// truncated and surfaced in error messages, so credentials sent in the
-// Authorization header cannot leak back through error messages even if the
-// server echoes the header.
+// amRedactedPlaceholder is the historical Alertmanager placeholder. The shared
+// redact.Placeholder is mapped onto it so existing log/error consumers and
+// tests keep observing the same marker.
+const amRedactedPlaceholder = "[REDACTED]"
+
+// redactSecret replaces every occurrence of each configured secret value in s.
+// It delegates to redact.Literals (which deduplicates and applies the longest
+// secret first) and maps the shared placeholder onto the Alertmanager marker.
+// It is applied to non-2xx response bodies before they are truncated and
+// surfaced in error messages, so credentials sent in the Authorization header
+// cannot leak back through error messages even if the server echoes the header.
 func redactSecret(s string, secrets []string) string {
-	for _, secret := range secrets {
-		if secret == "" {
-			continue
-		}
-		s = strings.ReplaceAll(s, secret, "[REDACTED]")
+	if s == "" || len(secrets) == 0 {
+		return s
 	}
-	return s
+	return strings.ReplaceAll(redact.Literals(s, secrets), redact.Placeholder, amRedactedPlaceholder)
 }
 
 // NewClient creates an Alertmanager client from config, wrapping the official

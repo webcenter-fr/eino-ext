@@ -14,6 +14,7 @@
 package redact
 
 import (
+	"encoding/base64"
 	"regexp"
 	"sort"
 	"strings"
@@ -111,6 +112,32 @@ func Map(v map[string]any) map[string]any {
 	}
 	redacted, _ := JSON(v).(map[string]any)
 	return redacted
+}
+
+// CredentialLiterals returns every literal form of the given credentials that
+// must be scrubbed from free-form text: the raw bearer token, "Bearer <token>",
+// the raw password, the raw username, and — when username or password is set —
+// the base64("user:pass") form and the "Basic <encoded>" header form.
+//
+// The result is intended to be passed to Literals before truncating an error
+// body: it covers the forms in which a server or proxy that echoes request
+// headers would render them (CWE-532 / CWE-200).
+func CredentialLiterals(username, password, bearerToken string) []string {
+	secrets := make([]string, 0, 6)
+	if bearerToken != "" {
+		secrets = append(secrets, bearerToken, "Bearer "+bearerToken)
+	}
+	if password != "" {
+		secrets = append(secrets, password)
+	}
+	if username != "" {
+		secrets = append(secrets, username)
+	}
+	if username != "" || password != "" {
+		encoded := base64.StdEncoding.EncodeToString([]byte(username + ":" + password))
+		secrets = append(secrets, encoded, "Basic "+encoded)
+	}
+	return secrets
 }
 
 // Literals replaces every non-empty secret in s with Placeholder. Secrets are

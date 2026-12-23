@@ -2,8 +2,9 @@ package file
 
 import (
 	"bufio"
+	"io/fs"
 	"os"
-	"path/filepath"
+	"path"
 	"strings"
 	"sync"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/cloudwego/eino/schema"
 	"github.com/goccy/go-json"
 	"github.com/webcenter-fr/eino-ext/components/memory"
+	"github.com/webcenter-fr/eino-ext/libs/toolkit/fileutil"
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/validate"
 )
 
@@ -33,8 +35,12 @@ type FileMemoryConfig struct {
 //
 //nolint:revive // FileMemory is the established public name.
 type FileMemory struct {
-	mu              sync.Mutex
-	dir             string
+	mu sync.Mutex
+
+	// root is the configured memory directory, opened with os.OpenRoot. Every
+	// filesystem operation goes through it, which confines all access beneath
+	// the directory and refuses symlink escapes.
+	root            *os.Root
 	maxWindowSize   int
 	tokenCounter    memory.TokenCounter
 	maxWindowTokens int
@@ -52,6 +58,12 @@ type FileConversation struct {
 	Messages   []*schema.Message `json:"messages"`
 	Activities []json.RawMessage `json:"-"`
 
+	// root is the os.Root that confines all filesystem access, and filePath is
+	// the path of the conversation file *relative to that root*
+	// ("<userId>/<id>.jsonl"). Both segments are validated by
+	// memory.ValidateIDSegment before the conversation is created, so the
+	// relative path cannot escape the root.
+	root     *os.Root
 	filePath string
 
 	maxWindowSize   int
@@ -74,8 +86,15 @@ func NewFileMemory(cfg FileMemoryConfig) (memory.Memory, error) {
 	if err := validate.Struct(&cfg); err != nil {
 		return nil, err
 	}
+	if err := fileutil.ValidateRootDir(cfg.Dir); err != nil {
+		return nil, errors.Wrap(err, "invalid memory directory")
+	}
 	if err := os.MkdirAll(cfg.Dir, 0o750); err != nil {
 		return nil, errors.Wrap(err, "failed to create memory directory")
+	}
+	root, err := os.OpenRoot(cfg.Dir)
+	if err != nil {
+		return nil, errors.Wrap(err, "failed to open memory directory")
 	}
 
 	tc := cfg.TokenCounter
@@ -84,7 +103,7 @@ func NewFileMemory(cfg FileMemoryConfig) (memory.Memory, error) {
 	}
 
 	return &FileMemory{
-		dir:             cfg.Dir,
+		root:            root,
 		maxWindowSize:   cfg.MaxWindowSize,
 		tokenCounter:    tc,
 		maxWindowTokens: cfg.MaxWindowTokens,
@@ -94,52 +113,40 @@ func NewFileMemory(cfg FileMemoryConfig) (memory.Memory, error) {
 
 // GetConversation returns a conversation by user and id, creating it if
 // createIfNotExist is true.
+//
+// Both ids are validated with memory.ValidateIDSegment before any filesystem
+// access, and all file operations are confined to the configured root
+// directory.
 func (m *FileMemory) GetConversation(userId string, id string, createIfNotExist bool) (memory.Conversation, error) {
+	if err := memory.ValidateConversationIDs(userId, id); err != nil {
+		return nil, err
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	filePath := filepath.Join(m.dir, userId, id+".jsonl")
+	filePath := path.Join(userId, id+".jsonl")
 
-	_, ok := m.conversations[userId]
-	if !ok {
-		if _, err := os.Stat(filepath.Dir(filePath)); os.IsNotExist(err) {
-			if err := os.MkdirAll(filepath.Dir(filePath), 0o750); err != nil {
+	if _, ok := m.conversations[userId]; !ok {
+		if _, err := m.root.Stat(userId); errors.Is(err, fs.ErrNotExist) {
+			if err := m.root.MkdirAll(userId, 0o750); err != nil {
 				return nil, errors.Wrap(err, "failed to create directory for conversation")
 			}
 		}
 		m.conversations[userId] = make(map[string]*FileConversation)
 	}
 
-	_, ok = m.conversations[userId][id]
-	if !ok {
-		if _, err := os.Stat(filePath); os.IsNotExist(err) {
-			if createIfNotExist {
-				if err := os.WriteFile(filePath, []byte(""), 0o600); err != nil {
-					return nil, errors.Wrap(err, "failed to create file for conversation")
-				}
-				if _, ok := m.conversations[userId]; !ok {
-					m.conversations[userId] = make(map[string]*FileConversation)
-				}
-				m.conversations[userId][id] = &FileConversation{
-					UserId:          userId,
-					ID:              id,
-					Messages:        make([]*schema.Message, 0),
-					filePath:        filePath,
-					maxWindowSize:   m.maxWindowSize,
-					tokenCounter:    m.tokenCounter,
-					maxWindowTokens: m.maxWindowTokens,
-				}
+	if _, ok := m.conversations[userId][id]; !ok {
+		con := m.newConversation(userId, id, filePath)
+		if _, err := m.root.Stat(filePath); errors.Is(err, fs.ErrNotExist) {
+			if !createIfNotExist {
+				// Nothing on disk to load: return the empty conversation.
+				m.conversations[userId][id] = con
+				return con, nil
 			}
-		}
-
-		con := &FileConversation{
-			UserId:          userId,
-			ID:              id,
-			Messages:        make([]*schema.Message, 0),
-			filePath:        filePath,
-			maxWindowSize:   m.maxWindowSize,
-			tokenCounter:    m.tokenCounter,
-			maxWindowTokens: m.maxWindowTokens,
+			if err := m.root.WriteFile(filePath, []byte(""), 0o600); err != nil {
+				return nil, errors.Wrap(err, "failed to create file for conversation")
+			}
 		}
 		_ = con.Load()
 		m.conversations[userId][id] = con
@@ -148,22 +155,41 @@ func (m *FileMemory) GetConversation(userId string, id string, createIfNotExist 
 	return m.conversations[userId][id], nil
 }
 
+// newConversation builds a FileConversation bound to m's root. The caller must
+// hold m.mu.
+func (m *FileMemory) newConversation(userId, id, filePath string) *FileConversation {
+	return &FileConversation{
+		UserId:          userId,
+		ID:              id,
+		Messages:        make([]*schema.Message, 0),
+		root:            m.root,
+		filePath:        filePath,
+		maxWindowSize:   m.maxWindowSize,
+		tokenCounter:    m.tokenCounter,
+		maxWindowTokens: m.maxWindowTokens,
+	}
+}
+
 // ListConversations returns all conversation IDs for the given user.
 func (m *FileMemory) ListConversations(userId string) ([]string, error) {
+	if err := memory.ValidateIDSegment("userId", userId); err != nil {
+		return nil, err
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	files, err := os.ReadDir(filepath.Join(m.dir, userId))
+	entries, err := fs.ReadDir(m.root.FS(), userId)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to read directory")
 	}
 
-	ids := make([]string, 0, len(files))
-	for _, file := range files {
-		if file.IsDir() {
+	ids := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() {
 			continue
 		}
-		ids = append(ids, strings.TrimSuffix(file.Name(), ".jsonl"))
+		ids = append(ids, strings.TrimSuffix(entry.Name(), ".jsonl"))
 	}
 
 	return ids, nil
@@ -171,14 +197,18 @@ func (m *FileMemory) ListConversations(userId string) ([]string, error) {
 
 // DeleteConversation removes a conversation from memory and disk.
 func (m *FileMemory) DeleteConversation(userId string, id string) error {
+	if err := memory.ValidateConversationIDs(userId, id); err != nil {
+		return err
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	filePath := filepath.Join(m.dir, userId, id+".jsonl")
-	if err := os.Remove(filePath); err != nil {
+	filePath := path.Join(userId, id+".jsonl")
+	if err := m.root.Remove(filePath); err != nil {
 		return errors.Wrap(err, "failed to delete file")
 	}
-	_ = os.Remove(filePath + ".activities")
+	_ = m.root.Remove(filePath + ".activities")
 
 	delete(m.conversations[userId], id)
 	return nil
@@ -274,7 +304,7 @@ func (c *FileConversation) SetActivities(raw []json.RawMessage) {
 }
 
 func (c *FileConversation) activitiesPath() string {
-	return filepath.Dir(c.filePath) + "/" + filepath.Base(c.filePath) + ".activities"
+	return c.filePath + ".activities"
 }
 
 func (c *FileConversation) saveActivities() {
@@ -282,12 +312,12 @@ func (c *FileConversation) saveActivities() {
 	if err != nil {
 		return
 	}
-	_ = os.WriteFile(c.activitiesPath(), data, 0o600)
+	_ = c.root.WriteFile(c.activitiesPath(), data, 0o600)
 }
 
 // Load reads the conversation from its backing file.
 func (c *FileConversation) Load() error {
-	reader, err := os.Open(c.filePath)
+	reader, err := c.root.Open(c.filePath)
 	if err != nil {
 		return errors.Wrap(err, "failed to open file")
 	}
@@ -307,8 +337,8 @@ func (c *FileConversation) Load() error {
 		return errors.Wrap(err, "scanner error")
 	}
 
-	data, err := os.ReadFile(c.activitiesPath())
-	if err != nil && !os.IsNotExist(err) {
+	data, err := c.root.ReadFile(c.activitiesPath())
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return errors.Wrap(err, "failed to read activities file")
 	}
 	if len(data) > 0 {
@@ -325,7 +355,7 @@ func (c *FileConversation) Save(msg *schema.Message) error {
 	str, _ := json.Marshal(msg)
 
 	// Append to file
-	f, err := os.OpenFile(c.filePath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	f, err := c.root.OpenFile(c.filePath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		return errors.Wrap(err, "failed to open message file")
 	}
@@ -345,7 +375,7 @@ func (c *FileConversation) GetUpdatedAt() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	info, err := os.Stat(c.filePath)
+	info, err := c.root.Stat(c.filePath)
 	if err != nil {
 		return ""
 	}

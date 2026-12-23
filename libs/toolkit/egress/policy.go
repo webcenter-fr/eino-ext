@@ -9,6 +9,7 @@
 package egress
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"strings"
@@ -111,6 +112,68 @@ func normalizeIP(ip net.IP) net.IP {
 	return ip
 }
 
+// BlockedIPRanges lists special-purpose ranges that must never be dialed as
+// egress destinations: unspecified, loopback, RFC1918, link-local (incl. cloud
+// metadata 169.254.0.0/16), CGNAT 100.64.0.0/10, benchmarking 198.18.0.0/15,
+// IETF protocol assignments 192.0.0.0/24, documentation ranges
+// 192.0.2.0/24 / 198.51.100.0/24 / 203.0.113.0/24 / 2001:db8::/32,
+// multicast, reserved 240.0.0.0/4, broadcast, and IPv6 ::/128, ::1/128,
+// ULA fc00::/7, link-local fe80::/10, multicast ff00::/8.
+//
+// It is the single source of truth shared by the egress proxy policy and the
+// LLM-facing fetch tools (see IsBlockedIP). Callers must not mutate it.
+var BlockedIPRanges = []*net.IPNet{
+	// IPv4 unspecified, loopback.
+	mustCIDR("0.0.0.0/32"),
+	mustCIDR("127.0.0.0/8"),
+	// RFC1918 private.
+	mustCIDR("10.0.0.0/8"),
+	mustCIDR("172.16.0.0/12"),
+	mustCIDR("192.168.0.0/16"),
+	// Link-local, including cloud metadata 169.254.169.254.
+	mustCIDR("169.254.0.0/16"),
+	// RFC6598 shared address space (CGNAT).
+	mustCIDR("100.64.0.0/10"),
+	// Benchmarking.
+	mustCIDR("198.18.0.0/15"),
+	// IETF protocol assignments and documentation.
+	mustCIDR("192.0.0.0/24"),
+	mustCIDR("192.0.2.0/24"),
+	mustCIDR("198.51.100.0/24"),
+	mustCIDR("203.0.113.0/24"),
+	// Multicast, reserved and broadcast.
+	mustCIDR("224.0.0.0/4"),
+	mustCIDR("240.0.0.0/4"),
+	mustCIDR("255.255.255.255/32"),
+	// IPv6 unspecified, loopback, ULA, link-local, documentation, multicast.
+	mustCIDR("::/128"),
+	mustCIDR("::1/128"),
+	mustCIDR("fc00::/7"),
+	mustCIDR("fe80::/10"),
+	mustCIDR("2001:db8::/32"),
+	mustCIDR("ff00::/8"),
+}
+
+// IsBlockedIP reports whether ip is a non-global / special-purpose address
+// that must not be reachable from an LLM-facing fetch. It normalizes
+// IPv4-mapped IPv6 and also covers cloud metadata IPs (169.254.169.254,
+// fd00:ec2::254).
+//
+// A nil IP is not classified (returns false): callers that require fail-closed
+// behavior must reject nil before calling.
+func IsBlockedIP(ip net.IP) bool {
+	normalized := normalizeIP(ip)
+	if normalized == nil {
+		return false
+	}
+	for _, blocked := range BlockedIPRanges {
+		if blocked.Contains(normalized) {
+			return true
+		}
+	}
+	return false
+}
+
 // isLocalIP reports whether ip belongs to a network that must not be reachable
 // unless AllowLocalNetwork is set. Covers both IPv4 and IPv6:
 //   - loopback          127.0.0.0/8, ::1
@@ -118,6 +181,11 @@ func normalizeIP(ip net.IP) net.IP {
 //   - link-local        169.254.0.0/16, fe80::/10 (unicast and multicast)
 //   - unspecified       0.0.0.0, ::
 //   - CGNAT             100.64.0.0/10
+//
+// It is deliberately narrower than IsBlockedIP: the proxy policy only treats
+// local-network destinations as special (documentation and benchmarking ranges
+// stay dialable, which existing proxy configurations rely on), whereas
+// LLM-facing fetches must also refuse every other non-global range.
 func isLocalIP(ip net.IP) bool {
 	if ip == nil {
 		return false
@@ -185,4 +253,57 @@ func (p *Policy) Allows(host string, ip net.IP) error {
 	}
 
 	return errors.Errorf("egress denied: host %q (%s) is not in the allowlist", host, ip)
+}
+
+// LookupIPFunc resolves a hostname into its IP addresses. It is the injectable
+// DNS seam used by ResolveAndValidateHostFunc so callers (and tests) can supply
+// deterministic answers without running a DNS server.
+type LookupIPFunc func(ctx context.Context, host string) ([]net.IP, error)
+
+// ResolveAndValidateHost resolves host with resolver and returns the validated
+// IP list; it returns an error if host is empty, if resolution fails, or if ANY
+// answer IsBlockedIP (fail closed on mixed answers, which defeats DNS rebinding
+// between check and dial).
+//
+// A nil resolver means net.DefaultResolver.
+func ResolveAndValidateHost(ctx context.Context, resolver *net.Resolver, host string) ([]net.IP, error) {
+	if resolver == nil {
+		resolver = net.DefaultResolver
+	}
+	return ResolveAndValidateHostFunc(ctx, func(ctx context.Context, host string) ([]net.IP, error) {
+		addrs, err := resolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		ips := make([]net.IP, 0, len(addrs))
+		for _, addr := range addrs {
+			ips = append(ips, addr.IP)
+		}
+		return ips, nil
+	}, host)
+}
+
+// ResolveAndValidateHostFunc is ResolveAndValidateHost with an injectable
+// lookup function. It keeps the same fail-closed semantics: every answer must
+// be a public address.
+func ResolveAndValidateHostFunc(ctx context.Context, lookup LookupIPFunc, host string) ([]net.IP, error) {
+	if strings.TrimSpace(host) == "" {
+		return nil, errors.New("egress: empty host")
+	}
+	if lookup == nil {
+		return nil, errors.New("egress: nil lookup function")
+	}
+	ips, err := lookup(ctx, host)
+	if err != nil {
+		return nil, errors.Wrapf(err, "egress: DNS resolution failed for %q", host)
+	}
+	if len(ips) == 0 {
+		return nil, errors.Errorf("egress: DNS resolution returned no addresses for %q", host)
+	}
+	for _, ip := range ips {
+		if ip == nil || IsBlockedIP(ip) {
+			return nil, errors.Errorf("egress: host %q resolves to blocked IP %s", host, ip)
+		}
+	}
+	return ips, nil
 }

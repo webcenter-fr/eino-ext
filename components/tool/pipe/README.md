@@ -97,12 +97,20 @@ running `jq -c '{query: .}'` can produce the arguments for the next tool.
 
 ## Security
 
-- `pipe_exec` is **not gated** by the safety middleware: shell steps run in the
-  isolated shell sandbox and tool steps invoke read-only registered tools, so no
-  user confirmation is required. `dryRun=true` still returns a pure
-  preview without executing anything.
+- **Conditional gate.** `pipe_exec` is not a write tool (it decides per call).
+  Every step is classified with `safety.ClassifyCommand` and the pipeline uses
+  the **worst-of** rule: if at least one step is gated, the whole pipeline
+  requires `dryRun` → `confirmed` → `Config.ExecutionAuthorizer` (fail closed
+  when nil). A fully read-only pipeline (`ls | grep | head`) runs ungated.
+  `dryRun=true` always returns a pure preview, adding `"gated"`,
+  `"gatedSteps"` and `"confirmationRequired"`.
 - Every shell step runs through `shell.RawExec`, which **always** enforces the
-  command blocklist.
+  command blocklist but performs **no** classification, gate or redaction — the
+  gate is the pipeline's job.
+- One approval covers the whole pipeline: a write-capable step is additionally
+  checked against `ExecutionAuthorizedFor(ctx, "pipe_exec")`, so a gated step is
+  never silently downgraded and the authorizer sees the full pipeline JSON
+  (bind the approval to its hash + call ID with a short TTL).
 - **Write tools as tool steps (opt-in gate).** Tools listed in
   `Config.WriteToolNames` (e.g. `kubernetes.WriteToolNames()`) are gated inside
   the pipeline exactly like the safety middleware gates top-level write tools:
@@ -113,7 +121,8 @@ running `jq -c '{query: .}'` can produce the arguments for the next tool.
   for tests/sandboxes only. Write tools **not** listed still fail closed via
   their own confirmation check (no grant reaches them).
 - Commands are typed `[]string`; the model never constructs a shell-language
-  pipeline string, so there is no new injection surface.
+  pipeline string, so there is no new injection surface — and the classifier
+  relies on exactly that: `|`, `>` and `;` inside an argument are literal text.
 - Sandbox egress depends on the backend: the Dagger proxy is a soft control that
   raw TCP tools bypass, and the Kubernetes sidecar's network namespace is
   governed by the Pod's `NetworkPolicy`. Neither is a per-container guarantee.

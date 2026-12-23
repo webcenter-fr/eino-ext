@@ -46,3 +46,21 @@ Benign keys such as `authMode`, `oauthPassThru`, `timeField`, `database` and
   must be marshaled first.
 - Redaction over-redacts by design. A `<redacted>` placeholder is always
   preferable to leaking a credential.
+
+## Credential literals
+
+```go
+secrets := redact.CredentialLiterals(username, password, bearerToken)
+body = redact.Literals(body, secrets)     // longest literal first
+```
+
+`CredentialLiterals` derives every surface form an error body, a redirect URL or
+a log line can leak: the raw values, `Bearer <token>`, `base64(user:password)`
+and `Basic <base64>`. `Literals` replaces them with `Placeholder` starting with
+the longest match, so a secret that contains another secret is never partially
+left behind.
+
+Use it on **untrusted text before truncation** — a proxy or a malicious endpoint
+can echo the credentials it received, and truncating first would emit a
+partially redacted secret. See `components/tool/grafana` and
+`components/model/copilot` for the reference call sites.

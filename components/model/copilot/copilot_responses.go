@@ -571,7 +571,7 @@ func (m *CopilotModel) sendResponsesRequestOnce(ctx context.Context, payload []b
 
 	// ... after reading, if we're in the 502 area, this is the responses code path
 	if resp.StatusCode != http.StatusOK {
-		bodyPreview := redactErrorBody(respBody)
+		bodyPreview := redactErrorBody(respBody, m.errorSecrets())
 		return nil, errors.Errorf("copilot: responses API call for model %q returned status %d: %s", body.Model, resp.StatusCode, bodyPreview)
 	}
 

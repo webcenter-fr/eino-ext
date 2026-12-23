@@ -15,6 +15,8 @@ import (
 	"emperror.dev/errors"
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
+
+	"github.com/webcenter-fr/eino-ext/libs/toolkit/redact"
 )
 
 const (
@@ -664,7 +666,7 @@ func (m *CopilotModel) sendChatRequestOnce(ctx context.Context, payload []byte, 
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		bodyPreview := redactErrorBody(respBody)
+		bodyPreview := redactErrorBody(respBody, m.errorSecrets())
 		m.logger.Errorf("copilot: %d-byte chat request failed with %d: %s (model=%s, msgs=%d, tools=%d)", len(payload), resp.StatusCode, bodyPreview, body.Model, len(body.Messages), len(body.Tools))
 		return nil, errors.Errorf("copilot: chat completions API call for model %q returned status %d: %s", body.Model, resp.StatusCode, bodyPreview)
 	}
@@ -774,15 +776,28 @@ func (m *CopilotModel) resolveModel(opts ...model.Option) string {
 
 // --- Auth headers ---
 
-// redactErrorBody truncates the response body to at most 500 characters to
-// avoid leaking sensitive data in error messages while retaining enough
-// context for debugging.
-func redactErrorBody(body []byte) string {
-	const maxLen = 500
-	if len(body) > maxLen {
-		return string(body[:maxLen]) + "..."
+// errorSecrets returns every literal form of the credentials this model can
+// send, so error bodies that echo them can be scrubbed before truncation.
+func (m *CopilotModel) errorSecrets() []string {
+	secrets := redact.CredentialLiterals("", "", m.lockedToken.get())
+	if m.cfg != nil {
+		secrets = append(secrets, redact.CredentialLiterals("", "", m.cfg.GitHubToken)...)
+		secrets = append(secrets, redact.CredentialLiterals("", "", m.cfg.CopilotToken)...)
 	}
-	return string(body)
+	return secrets
+}
+
+// redactErrorBody scrubs every credential literal from body, then truncates it
+// to at most 500 characters. Truncation alone is not redaction: a compromised
+// endpoint or intermediary can echo the Authorization header in a non-2xx body
+// (CWE-532 / CWE-200).
+func redactErrorBody(body []byte, secrets []string) string {
+	const maxLen = 500
+	redacted := redact.Literals(redact.Text(string(body)), secrets)
+	if len(redacted) > maxLen {
+		return redacted[:maxLen] + "..."
+	}
+	return redacted
 }
 
 func setAuthHeaders(req *http.Request, token string) {

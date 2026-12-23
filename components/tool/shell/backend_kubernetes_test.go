@@ -599,6 +599,30 @@ func TestValidateSidecarPodSecurity(t *testing.T) {
 			},
 		},
 		{
+			// SEC-008: a ConfigMap-backed env var is readable by a
+			// model-directed printenv just like a Secret one.
+			name: "configMap valueFrom",
+			mutate: func(p *corev1.Pod) {
+				p.Spec.Containers[1].Env = []corev1.EnvVar{{
+					Name:      "CONFIG",
+					ValueFrom: &corev1.EnvVarSource{ConfigMapKeyRef: &corev1.ConfigMapKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "agent-config"}, Key: "value"}},
+				}}
+			},
+		},
+		{
+			name: "configMap envFrom",
+			mutate: func(p *corev1.Pod) {
+				p.Spec.Containers[1].EnvFrom = []corev1.EnvFromSource{{ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "agent-config"}}}}
+			},
+		},
+		{
+			// SEC-008: an inline credential-looking value is exposed the same way.
+			name: "inline credential-bearing env",
+			mutate: func(p *corev1.Pod) {
+				p.Spec.Containers[1].Env = []corev1.EnvVar{{Name: "GITHUB_TOKEN", Value: "ghp_inline"}}
+			},
+		},
+		{
 			name: "secret volume mounted",
 			mutate: func(p *corev1.Pod) {
 				p.Spec.Volumes = append(p.Spec.Volumes, corev1.Volume{
@@ -809,6 +833,22 @@ func TestValidateSidecarPodSecurity(t *testing.T) {
 			assert.ErrorIs(t, err, ErrSidecarSecurity)
 		})
 	}
+}
+
+// TestValidateSidecarPodAcceptsNonSensitiveEnv pins the SEC-008 boundary: a
+// non-credential inline variable is allowed, only credential-bearing or
+// ConfigMap/Secret-backed ones are rejected.
+func TestValidateSidecarPodAcceptsNonSensitiveEnv(t *testing.T) {
+	pod := securePod()
+	pod.Spec.Containers[1].Env = []corev1.EnvVar{
+		{Name: "LANG", Value: "C.UTF-8"},
+		{Name: "PATH", Value: "/usr/local/bin:/usr/bin:/bin"},
+	}
+
+	cfg := &KubernetesConfig{Namespace: "ns", PodName: "agent", Container: "shell", AgentContainer: "agent"}
+	container, err := validateSidecarPod(pod, cfg, "/workspace")
+	require.NoError(t, err)
+	assert.Equal(t, "shell", container.Name)
 }
 
 func TestValidateSidecarPodAcceptsSecurePod(t *testing.T) {

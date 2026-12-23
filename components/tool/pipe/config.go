@@ -52,10 +52,11 @@ type Config struct {
 
 // Params defines the parameters for a pipeline invocation.
 type Params struct {
-	Steps   []Step `json:"steps" validate:"required,min=1" jsonschema:"(required) Ordered pipeline steps"`
-	Profile string `json:"profile,omitempty" validate:"omitempty" jsonschema:"(optional) Profile override for shell steps"`
-	DryRun  bool   `json:"dryRun,omitempty" jsonschema:"(optional) If true, preview the pipeline without executing"`
-	Timeout string `json:"timeout,omitempty" validate:"omitempty" jsonschema:"(optional) Timeout duration string for the whole pipeline"`
+	Steps     []Step `json:"steps" validate:"required,min=1" jsonschema:"(required) Ordered pipeline steps"`
+	Profile   string `json:"profile,omitempty" validate:"omitempty" jsonschema:"(optional) Profile override for shell steps"`
+	DryRun    bool   `json:"dryRun,omitempty" jsonschema:"(optional) If true, preview the pipeline without executing"`
+	Confirmed bool   `json:"confirmed,omitempty" jsonschema:"(optional) Required (with host authorization) when at least one step is gated; pipelines of only safe read-only steps ignore it"`
+	Timeout   string `json:"timeout,omitempty" validate:"omitempty" jsonschema:"(optional) Timeout duration string for the whole pipeline"`
 }
 
 // Step is a single pipeline stage. Exactly one of Shell or Tool must be set.

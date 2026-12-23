@@ -211,3 +211,65 @@ func TestFileToolsUngatedUnderSafetyMiddleware(t *testing.T) {
 	_, err = invoke("github_issue_create", `{"instance": "test", "owner": "testowner", "repo": "testrepo", "title": "title", "body": "body"}`)
 	require.ErrorIs(t, err, toolkitsafety.ErrGateRequired)
 }
+
+// localMutationToolNames are the GitHub tools that intentionally mutate the
+// session-scoped clone WITHOUT the dry-run/confirmed gate (SEC-004).
+var localMutationToolNames = []string{
+	"github_repo_clone",
+	"github_repo_pull",
+	"github_file_write",
+	"github_file_edit",
+	"github_file_delete",
+	"github_file_copy",
+	"github_file_move",
+	"github_branch_checkout",
+}
+
+// TestLocalMutationToolsAreIntentionallyUngated pins an INTENTIONAL design
+// decision (audit SEC-004, user-approved): the local-clone mutation tools are
+// NOT gated because they only ever touch the ephemeral session clone, while
+// github_commit_push is the single gated remote-persistence point.
+//
+// If a change moves one of these into the write set (or drops a remote write
+// from it), this test fails loudly: that must be a deliberate, reviewed
+// decision, and the SEC-004 security model (registry.go comment, README,
+// docs/design/*.en.md and *.fr.md) must be updated with it.
+func TestLocalMutationToolsAreIntentionallyUngated(t *testing.T) {
+	ctx := context.Background()
+	configs := registryTestConfigs(t.TempDir(), "")
+
+	readOnlyTools, err := NewReadOnlyTools(ctx, configs)
+	require.NoError(t, err)
+
+	readOnlyNames := make(map[string]bool, len(readOnlyTools))
+	for _, tl := range readOnlyTools {
+		info, infoErr := tl.Info(ctx)
+		require.NoError(t, infoErr)
+		readOnlyNames[info.Name] = true
+	}
+
+	writeNames, err := ExtractWriteToolNames(ctx, configs)
+	require.NoError(t, err)
+	writeSet := make(map[string]bool, len(writeNames))
+	for _, name := range writeNames {
+		writeSet[name] = true
+	}
+
+	// The published write set is exactly the extracted write tools.
+	assert.ElementsMatch(t, WriteToolNames(), writeNames)
+
+	// Remote persistence is gated: github_commit_push and every other write tool.
+	assert.Contains(t, WriteToolNames(), "github_commit_push")
+
+	// The 8 local-clone mutations are read-only-classified and not gated.
+	for _, name := range localMutationToolNames {
+		assert.True(t, readOnlyNames[name], "%s must stay in the read-only set (SEC-004)", name)
+		assert.NotContains(t, WriteToolNames(), name, "%s must stay ungated (SEC-004)", name)
+		assert.False(t, writeSet[name], "%s must stay ungated (SEC-004)", name)
+	}
+
+	// The two sets are disjoint: a tool is either gated or read-only.
+	for name := range writeSet {
+		assert.False(t, readOnlyNames[name], "%s must not be in both sets", name)
+	}
+}

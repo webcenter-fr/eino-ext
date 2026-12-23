@@ -12,6 +12,8 @@ import (
 
 	"emperror.dev/errors"
 	"github.com/sirupsen/logrus"
+
+	"github.com/webcenter-fr/eino-ext/libs/toolkit/redact"
 )
 
 const sessionPath = "/models/session"
@@ -120,12 +122,12 @@ func doSessionRequest(ctx context.Context, baseURL, copilotToken string, modelHi
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, errors.Errorf("copilot: session request returned status %d: %s", resp.StatusCode, redactErrorBody(respBody))
+		return nil, errors.Errorf("copilot: session request returned status %d: %s", resp.StatusCode, redactErrorBody(respBody, redact.CredentialLiterals("", "", copilotToken)))
 	}
 
 	var sresp sessionResponse
 	if err := json.Unmarshal(respBody, &sresp); err != nil {
-		return nil, errors.Wrapf(err, "copilot: failed to decode session response (body: %s)", redactErrorBody(respBody))
+		return nil, errors.Wrapf(err, "copilot: failed to decode session response (body: %s)", redactErrorBody(respBody, redact.CredentialLiterals("", "", copilotToken)))
 	}
 	if sresp.SessionToken == "" {
 		return nil, errors.New("copilot: session response returned empty session_token")

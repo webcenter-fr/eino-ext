@@ -1,6 +1,7 @@
 package redact
 
 import (
+	"encoding/base64"
 	"testing"
 
 	"github.com/goccy/go-json"
@@ -125,6 +126,52 @@ func TestLiterals(t *testing.T) {
 	got := Literals("value=token-abc and abc and token-abc", secrets)
 
 	assert.Equal(t, "value=<redacted> and <redacted> and <redacted>", got)
+}
+
+func TestLiteralsAppliesLongestFirst(t *testing.T) {
+	t.Parallel()
+
+	// "Bearer tok" is longer than "tok": replacing the short form first would
+	// leave "<redacted> "<redacted>" instead of one placeholder.
+	got := Literals("header: Bearer tok", []string{"tok", "Bearer tok"})
+	assert.Equal(t, "header: <redacted>", got)
+}
+
+func TestCredentialLiterals(t *testing.T) {
+	t.Parallel()
+
+	encoded := base64.StdEncoding.EncodeToString([]byte("admin:pw"))
+
+	tests := []struct {
+		name     string
+		username string
+		password string
+		token    string
+		want     []string
+	}{
+		{name: "empty inputs", want: []string{}},
+		{name: "token only", token: "tok", want: []string{"tok", "Bearer tok"}},
+		{
+			name:     "user and pass",
+			username: "admin",
+			password: "pw",
+			want:     []string{"pw", "admin", encoded, "Basic " + encoded},
+		},
+		{
+			name:     "all three",
+			username: "admin",
+			password: "pw",
+			token:    "tok",
+			want:     []string{"tok", "Bearer tok", "pw", "admin", encoded, "Basic " + encoded},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, CredentialLiterals(tt.username, tt.password, tt.token))
+		})
+	}
 }
 
 func TestLiteralsNoSecrets(t *testing.T) {

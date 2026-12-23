@@ -231,3 +231,18 @@ result, _ = write.InvokableRun(ctx, `{
   `DashboardBuildOutput` → `DashboardSaveOutput`. New:
   `DashboardWriteTool`/`NewDashboardWriteTool`/`DashboardWriteParams`/
   `DashboardDeleteOutput`.
+
+## Security
+
+- **Error-body redaction.** Grafana (or a proxy in front of it) can echo the
+  credentials it received inside an error body. `(*grafanaClient).errorSecrets`
+  builds `redact.CredentialLiterals(username, password, bearerToken)` and the
+  body is scrubbed **before** it is truncated (512 bytes) and before it reaches
+  an error message or a log line, so a partially redacted body is never emitted.
+- Credentials are never placed in URLs that are logged; `redact.Text` covers the
+  remaining free-form text (SQL descriptions, environment values, …).
+- The write tool (`grafana_dashboard_write`) is gated: dry-run → `confirmed` →
+  host `ExecutionAuthorizer`. See `libs/toolkit/safety`.
+- Host responsibility: keep the Grafana token in a least-privilege service
+  account, and do not point the component at an untrusted reverse proxy — the
+  redaction is defense in depth, not a substitute for a trusted endpoint.

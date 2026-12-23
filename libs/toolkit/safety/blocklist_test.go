@@ -1,6 +1,7 @@
 package safety
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -191,6 +192,41 @@ func TestDefaultCommandBlocklist_BypassVectors(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			err := CheckBlocklist(compiled, tt.command)
 			assert.Error(t, err, "expected blocklist to catch %q", tt.name)
+		})
+	}
+}
+
+// TestDefaultCommandBlocklist_PrintenvCredentials pins the SEC-008 second-layer
+// block: printenv of a credential-looking variable name is hard-blocked, while
+// non-sensitive printenv uses are left to the classifier gate.
+func TestDefaultCommandBlocklist_PrintenvCredentials(t *testing.T) {
+	t.Parallel()
+
+	compiled, err := CompileBlocklist(DefaultCommandBlocklist)
+	require.NoError(t, err)
+
+	blocked := [][]string{
+		{"printenv", "GITHUB_TOKEN"},
+		{"printenv", "GITHUB_TOKEN", "DB_PASSWORD"},
+		{"/usr/bin/printenv", "AWS_SECRET_ACCESS_KEY"},
+		{"printenv", "MY_CREDENTIALS"},
+		{"printenv", "BASIC_AUTH"},
+	}
+	for _, command := range blocked {
+		t.Run("blocked "+strings.Join(command, " "), func(t *testing.T) {
+			t.Parallel()
+			assert.Error(t, CheckBlocklist(compiled, command))
+		})
+	}
+
+	allowed := [][]string{
+		{"printenv", "PATH"},
+		{"printenv", "HOME", "SHELL"},
+	}
+	for _, command := range allowed {
+		t.Run("allowed "+strings.Join(command, " "), func(t *testing.T) {
+			t.Parallel()
+			assert.NoError(t, CheckBlocklist(compiled, command))
 		})
 	}
 }

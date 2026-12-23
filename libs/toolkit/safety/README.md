@@ -138,3 +138,52 @@ owner references. Returns `IsManaged`, `ManagedBy`, `ControllerName`, and any
 | `PhaseDryRun` | Write tool dry-run preview |
 | `PhaseExecute` | Write tool confirmed execution |
 | `PhaseRejected` | Call rejected by policy or gate |
+
+## Command classification (`classify.go`)
+
+`shell_exec` and `pipe_exec` gate **conditionally**: provably read-only commands
+run without any gate, everything else keeps the dry-run/`confirmed`/authorizer
+gate.
+
+```go
+safety.ClassifyCommand(argv)      // CommandSafe | CommandGated
+safety.ClassifyPipeline(argvs)    // gated if ANY step is gated (worst-of)
+safety.SafeCommandNames()         // sorted allowlist, for docs/tests
+```
+
+- `CommandGated` is the **zero value**, so an unknown/empty argv is gated — the
+  classifier fails closed by construction.
+- `argv[0]` must be a bare name or an absolute path under `/bin/`, `/usr/bin/`,
+  `/sbin/`, `/usr/sbin/` or `/usr/local/bin/`; a relative or out-of-tree path is
+  gated because the model could have placed the binary.
+- Argument rules restrict `env` (bare only), `printenv` (no credential-bearing
+  name), `find` (`-delete`/`-exec`/`-fprint*`), `sed` (conservative segment
+  analysis: `-i`, scripts from a file, every `w`/`W` write form including
+  `s/a/b/wfile`, and GNU sed's `e`/`s///e` shell execution), `tar` (list and
+  create-to-stdout only; `--checkpoint-action`, `--use-compress-program`,
+  `-I`, `--rmt-command`, `--rsh-command` always gated), `rg` (`--pre`), `top`
+  (batch + bounded iterations), `git` (read-only subcommands; list-only
+  `branch`/`tag` — a bare name creates a ref; `git grep -O` executes a pager;
+  `fetch` is gated), `sort` (`-o`/`--output` writes a file), `uniq` (a second
+  operand is an OUTPUT file), `less` (`-o`/`-O`/`--log-file`, `+cmd` init
+  commands), `more` (`+cmd`), `tree` (`-o`/`--file`), `yq` (`-i`/`--inplace`/
+  `--split-output`) and `hostname` (an operand or `-F` sets the hostname).
+- Classification is only sound because both backends exec an argv vector with no
+  shell: `|`, `>`, `;` inside an argument are literal text, never operators.
+
+## Conditional gating helper (`gate.go`)
+
+```go
+ctx, err = safety.GateExecution(ctx, "shell_exec", gp, argsJSON, authorizer)
+```
+
+Rules, in order: `DryRun` → allow; not `Confirmed` → `ErrGateRequired`; ctx
+already carries `ExecutionAuthorizedFor(ctx, toolName)` → allow; otherwise an
+authorizer is mandatory (`nil` ⇒ `ErrExecutionNotAuthorized`, fail closed), its
+denial is wrapped with the tool name, and its approval marks the ctx with
+`WithExecutionAuthorized`.
+
+Tools that gate themselves are **not** listed in `WriteToolNames()`; the
+middleware remains the audit + CEL policy layer for every call. Host
+responsibilities: bind approvals to the args hash + call ID with a short TTL,
+never derive a decision from the arguments, and audit denials.

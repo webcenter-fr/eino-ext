@@ -80,3 +80,38 @@ defer turn.Discard() // rollback on error
 window, _ := turn.Window(4000)
 turn.CommitAssistant(assistantMsg)
 ```
+
+## Security
+
+Ids come from untrusted callers (an HTTP API, an LLM tool argument), yet they are
+used as path segments and document keys. Every `Memory` implementation MUST call
+`memory.ValidateIDSegment(kind, value)` **before any filesystem or network
+access**:
+
+```go
+// Rejects: "", ".", "..", any ".." substring, '/', '\', absolute paths,
+// NUL/control characters, and values longer than memory.MaxIDLength (128 bytes).
+if err := memory.ValidateIDSegment("userId", userId); err != nil {
+    return err
+}
+```
+
+`components/memory/session` already validates both ids in `BeginTurn`,
+`ListConversations` and `DeleteConversation`, so a store reached through the
+session manager is protected even if the store itself forgot to validate.
+
+### `FileMemory` confinement
+
+- `FileMemoryConfig.Dir` is validated with `fileutil.ValidateRootDir` (no relative
+  path, no `..`, no system directory) and opened once with `os.OpenRoot`.
+- Every operation goes through that `*os.Root` (`Stat`, `MkdirAll`, `WriteFile`,
+  `OpenFile`, `ReadFile`, `Remove`, `fs.ReadDir(root.FS(), userDir)`), so a
+  symlink planted inside a tenant directory cannot escape the root.
+- Conversation paths are **root-relative** (`<userId>/<id>.jsonl`); the
+  activities sidecar is `<userId>/<id>.jsonl.activities`.
+- Files are created `0600` in directories created `0750`.
+
+Two tenants therefore cannot read, list, append to or delete each other's
+conversations, even through traversal or symlink attempts; see
+`TestRejectMaliciousIDs`, `TestTwoTenantIsolation` and
+`TestSymlinkEscapeIsBlocked`.

@@ -1,8 +1,11 @@
 package egress
 
 import (
+	"context"
 	"net"
 	"testing"
+
+	"emperror.dev/errors"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -224,4 +227,106 @@ func TestPolicy_ProxyEnv(t *testing.T) {
 func TestPolicy_ProxyEnv_NoCIDREntries(t *testing.T) {
 	pol := &Policy{DefaultDeny: true, AllowLocalNetwork: true}
 	assert.NotContains(t, pol.ProxyEnv("http://eino-egress:3128")["NO_PROXY"], "/")
+}
+
+func TestIsBlockedIP(t *testing.T) {
+	t.Parallel()
+
+	blocked := []string{
+		"0.0.0.0",
+		"::",
+		"127.0.0.1",
+		"::1",
+		"10.0.0.1",
+		"172.16.0.1",
+		"192.168.1.1",
+		"169.254.169.254",
+		"fe80::1",
+		"fd00::1",
+		"fd00:ec2::254",
+		"100.64.0.1",
+		"198.18.0.1",
+		"192.0.0.9",
+		"192.0.2.1",
+		"198.51.100.1",
+		"203.0.113.1",
+		"224.0.0.1",
+		"240.0.0.1",
+		"255.255.255.255",
+		"ff02::1",
+		"::ffff:127.0.0.1",
+	}
+	for _, raw := range blocked {
+		t.Run(raw+" blocked", func(t *testing.T) {
+			t.Parallel()
+			assert.True(t, IsBlockedIP(net.ParseIP(raw)), "%s must be blocked", raw)
+		})
+	}
+
+	allowed := []string{"8.8.8.8", "1.1.1.1", "2606:4700:4700::1111", "::ffff:8.8.8.8"}
+	for _, raw := range allowed {
+		t.Run(raw+" allowed", func(t *testing.T) {
+			t.Parallel()
+			assert.False(t, IsBlockedIP(net.ParseIP(raw)), "%s must not be blocked", raw)
+		})
+	}
+
+	assert.False(t, IsBlockedIP(nil), "nil is not classified")
+}
+
+func TestResolveAndValidateHostFunc(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	t.Run("empty host", func(t *testing.T) {
+		t.Parallel()
+		_, err := ResolveAndValidateHostFunc(ctx, func(context.Context, string) ([]net.IP, error) {
+			return []net.IP{net.ParseIP("8.8.8.8")}, nil
+		}, "  ")
+		require.Error(t, err)
+	})
+
+	t.Run("resolution failure", func(t *testing.T) {
+		t.Parallel()
+		_, err := ResolveAndValidateHostFunc(ctx, func(context.Context, string) ([]net.IP, error) {
+			return nil, errors.New("no such host")
+		}, "example.com")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "DNS resolution failed")
+	})
+
+	t.Run("no answers", func(t *testing.T) {
+		t.Parallel()
+		_, err := ResolveAndValidateHostFunc(ctx, func(context.Context, string) ([]net.IP, error) {
+			return nil, nil
+		}, "example.com")
+		require.Error(t, err)
+	})
+
+	t.Run("all public accepted", func(t *testing.T) {
+		t.Parallel()
+		ips, err := ResolveAndValidateHostFunc(ctx, func(context.Context, string) ([]net.IP, error) {
+			return []net.IP{net.ParseIP("8.8.8.8"), net.ParseIP("1.1.1.1")}, nil
+		}, "example.com")
+		require.NoError(t, err)
+		assert.Len(t, ips, 2)
+	})
+
+	t.Run("mixed public and private fails closed", func(t *testing.T) {
+		t.Parallel()
+		_, err := ResolveAndValidateHostFunc(ctx, func(context.Context, string) ([]net.IP, error) {
+			return []net.IP{net.ParseIP("8.8.8.8"), net.ParseIP("169.254.169.254")}, nil
+		}, "rebind.example")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "blocked IP")
+	})
+
+	t.Run("private only fails", func(t *testing.T) {
+		t.Parallel()
+		_, err := ResolveAndValidateHostFunc(ctx, func(context.Context, string) ([]net.IP, error) {
+			return []net.IP{net.ParseIP("10.0.0.5")}, nil
+		}, "internal.example")
+		require.Error(t, err)
+	})
 }

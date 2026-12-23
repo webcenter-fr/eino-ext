@@ -63,7 +63,7 @@ func TestAcquireAutoSessionSuccess(t *testing.T) {
 		// Verify the raw JSON uses [] (empty array) for model_hints, not null.
 		// The Copilot API expects an explicitly empty array to trigger auto-selection.
 		if !strings.Contains(string(body), `"model_hints":[]`) {
-			http.Error(w, fmt.Sprintf("expected model_hints:[] in body, got %s", redactErrorBody(body)), http.StatusBadRequest)
+			http.Error(w, fmt.Sprintf("expected model_hints:[] in body, got %s", redactErrorBody(body, nil)), http.StatusBadRequest)
 			return
 		}
 

@@ -162,6 +162,10 @@ func (sm *SessionManager) activeLocks() int {
 // The returned Turn MUST be released via CommitAssistant or Discard (typically
 // `defer turn.Discard()`), otherwise the session stays locked.
 func (sm *SessionManager) BeginTurn(userId, id string, userMsg *schema.Message) (*Turn, error) {
+	if err := memory.ValidateConversationIDs(userId, id); err != nil {
+		return nil, err
+	}
+
 	key := sessionKey(userId, id)
 	sm.lock(key)
 
@@ -174,8 +178,11 @@ func (sm *SessionManager) BeginTurn(userId, id string, userMsg *schema.Message) 
 	return &Turn{sm: sm, key: key, conv: conv, pendingUser: userMsg}, nil
 }
 
-// ListConversations forwards to the underlying store.
+// ListConversations forwards to the underlying store after validating userId.
 func (sm *SessionManager) ListConversations(userId string) ([]string, error) {
+	if err := memory.ValidateIDSegment("userId", userId); err != nil {
+		return nil, err
+	}
 	return sm.mem.ListConversations(userId)
 }
 
@@ -183,6 +190,10 @@ func (sm *SessionManager) ListConversations(userId string) ([]string, error) {
 // the session lock to avoid racing an in-flight turn; the ref-counted cleanup
 // then removes the now-unused lock entry, preventing a memory leak.
 func (sm *SessionManager) DeleteConversation(userId, id string) error {
+	if err := memory.ValidateConversationIDs(userId, id); err != nil {
+		return err
+	}
+
 	key := sessionKey(userId, id)
 	sm.lock(key)
 	defer sm.unlock(key)

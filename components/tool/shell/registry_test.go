@@ -128,11 +128,11 @@ func TestInvokeAndStreamThroughBackend(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = tool.Close() })
 
-	out, err := tool.Invoke(context.Background(), &Params{Command: []string{"run"}})
+	out, err := tool.Invoke(context.Background(), &Params{Command: []string{"ls"}})
 	require.NoError(t, err)
 	assert.Equal(t, "alpha\nbeta\n[stderr]\nwarning\n[exit code: 3]", out)
 
-	sr, err := tool.InvokeAsStream(context.Background(), &Params{Command: []string{"run"}})
+	sr, err := tool.InvokeAsStream(context.Background(), &Params{Command: []string{"ls"}})
 	require.NoError(t, err)
 	defer sr.Close()
 
@@ -167,7 +167,7 @@ func TestInvokeAppliesConfiguredOutputLimits(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = tool.Close() })
 
-	out, err := tool.Invoke(context.Background(), &Params{Command: []string{"run"}})
+	out, err := tool.Invoke(context.Background(), &Params{Command: []string{"ls"}})
 	require.NoError(t, err)
 	assert.Contains(t, out, "[stdout truncated: showing 10 of 40 lines")
 }

@@ -118,7 +118,7 @@ func TestPipeInvoke(t *testing.T) {
 			params: &Params{
 
 				Steps: []Step{
-					{Shell: &ShellStep{Command: []string{"emit-json"}}},
+					{Shell: &ShellStep{Command: []string{"cat"}}},
 					{Tool: &ToolStep{Name: "echo"}},
 				},
 			},
@@ -137,7 +137,7 @@ func TestPipeInvoke(t *testing.T) {
 			params: &Params{
 
 				Steps: []Step{
-					{Shell: &ShellStep{Command: []string{"emit"}}},
+					{Shell: &ShellStep{Command: []string{"cat"}}},
 					{Tool: &ToolStep{Name: "echo", Args: map[string]any{"a": "b"}}},
 				},
 			},
@@ -509,14 +509,18 @@ func TestPipeWriteToolStepGate(t *testing.T) {
 	})
 
 	t.Run("dry-run write step runs preview and appends guidance", func(t *testing.T) {
+		// The pipeline is gated by the write tool step, so it needs pipeline-level
+		// confirmation plus host authorization; the step's own dryRun then runs
+		// the preview and appends the guidance.
 		pipeTool := newTestTool(&fakeShell{}, map[string]tool.InvokableTool{
 			"kw": &fakeTool{fn: func(_ context.Context, args string) (string, error) {
 				return "preview:" + args, nil
 			}},
-		}, gatedCfg(nil))
+		}, gatedCfg(&fakeAuthorizer{approve: map[string]bool{"pipe_exec": true}}))
 
 		out, err := pipeTool.Invoke(context.Background(), &Params{
-			Steps: []Step{{Tool: &ToolStep{Name: "kw", Args: map[string]any{"dryRun": true}}}},
+			Confirmed: true,
+			Steps:     []Step{{Tool: &ToolStep{Name: "kw", Args: map[string]any{"dryRun": true}}}},
 		})
 		require.NoError(t, err)
 		assert.Contains(t, out, `"dryRun":true`)
@@ -529,7 +533,8 @@ func TestPipeWriteToolStepGate(t *testing.T) {
 		}, gatedCfg(nil))
 
 		_, err := pipeTool.Invoke(context.Background(), &Params{
-			Steps: []Step{{Tool: &ToolStep{Name: "kw", Args: map[string]any{"confirmed": true}}}},
+			Confirmed: true,
+			Steps:     []Step{{Tool: &ToolStep{Name: "kw", Args: map[string]any{"confirmed": true}}}},
 		})
 		require.ErrorIs(t, err, toolkitsafety.ErrExecutionNotAuthorized)
 	})
@@ -546,20 +551,25 @@ func TestPipeWriteToolStepGate(t *testing.T) {
 	})
 
 	t.Run("confirmed with approving authorizer executes with authorization", func(t *testing.T) {
+		// Pipeline-level authorization subsumes the per-step gate: the step's
+		// args need no confirmed flag of their own.
 		var innerAuthorized bool
+		auth := &fakeAuthorizer{approve: map[string]bool{"pipe_exec": true}}
 		pipeTool := newTestTool(&fakeShell{}, map[string]tool.InvokableTool{
 			"kw": &fakeTool{fn: func(ctx context.Context, args string) (string, error) {
 				innerAuthorized = toolkitsafety.ExecutionAuthorizedFor(ctx, "kw")
 				return "done:" + args, nil
 			}},
-		}, gatedCfg(&fakeAuthorizer{approve: map[string]bool{"kw": true}}))
+		}, gatedCfg(auth))
 
 		out, err := pipeTool.Invoke(context.Background(), &Params{
-			Steps: []Step{{Tool: &ToolStep{Name: "kw", Args: map[string]any{"confirmed": true}}}},
+			Confirmed: true,
+			Steps:     []Step{{Tool: &ToolStep{Name: "kw", Args: map[string]any{"value": "v"}}}},
 		})
 		require.NoError(t, err)
 		assert.True(t, innerAuthorized)
 		assert.Contains(t, out, "done:")
+		assert.Equal(t, []string{"pipe_exec"}, auth.calls, "the authorizer is consulted once, for the pipeline")
 	})
 
 	t.Run("confirmed with denying authorizer fails", func(t *testing.T) {
@@ -568,7 +578,8 @@ func TestPipeWriteToolStepGate(t *testing.T) {
 		}, gatedCfg(&fakeAuthorizer{denyErr: assert.AnError}))
 
 		_, err := pipeTool.Invoke(context.Background(), &Params{
-			Steps: []Step{{Tool: &ToolStep{Name: "kw", Args: map[string]any{"confirmed": true}}}},
+			Confirmed: true,
+			Steps:     []Step{{Tool: &ToolStep{Name: "kw", Args: map[string]any{"confirmed": true}}}},
 		})
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "not authorized")
@@ -586,7 +597,8 @@ func TestPipeWriteToolStepGate(t *testing.T) {
 		}, cfg)
 
 		out, err := pipeTool.Invoke(context.Background(), &Params{
-			Steps: []Step{{Tool: &ToolStep{Name: "kw", Args: map[string]any{"confirmed": true}}}},
+			Confirmed: true,
+			Steps:     []Step{{Tool: &ToolStep{Name: "kw", Args: map[string]any{"confirmed": true}}}},
 		})
 		require.NoError(t, err)
 		assert.True(t, innerAuthorized)

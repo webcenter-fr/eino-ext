@@ -7,6 +7,10 @@ import (
 	"net/http"
 	"net/url"
 	"time"
+
+	"emperror.dev/errors"
+
+	"github.com/webcenter-fr/eino-ext/libs/toolkit/egress"
 )
 
 // DefaultConfig values for the websearch component.
@@ -58,6 +62,14 @@ type Config struct {
 	// HTTPClient, ensure you implement equivalent SSRF protection in your own
 	// transport, or rely solely on the pre-flight checkSSRF hostname resolution.
 	HTTPClient *http.Client `json:"-" jsonschema:"-"`
+	// AllowProxy trusts an environment HTTP(S)_PROXY to enforce destination
+	// egress. Default false: when a proxy is configured and SSRF protection is
+	// on, the client is not built, because the proxy would resolve the real
+	// destination and defeat the pre-flight and dial-time checks.
+	AllowProxy bool `jsonschema:"description=Trust the environment HTTP(S)_PROXY to enforce destination egress (only with an egress-enforcing proxy); default false disallows untrusted proxies when SSRF protection is on"`
+	// Resolver overrides DNS resolution for the SSRF guard. Nil means the
+	// package default resolver; tests inject a deterministic one.
+	Resolver *net.Resolver `json:"-" validate:"-" jsonschema:"-"`
 	// SkipSSRFCheck disables SSRF protection. Only set this for testing
 	// against local servers.
 	//
@@ -98,58 +110,161 @@ func (c Config) applyDefaults(defaults Config) Config {
 	return c
 }
 
-// getHTTPClient returns the configured HTTP client, or builds a default one
-// with an SSRF-safe transport (unless SkipSSRFCheck is set).
-func getHTTPClient(cfg *Config) *http.Client {
+// dialResolver resolves hostnames for the SSRF guard. It is a package var so
+// tests can inject a deterministic resolver.
+var dialResolver = net.DefaultResolver
+
+// lookupIPs resolves host to its raw DNS answers. It is a package-level seam so
+// tests can supply deterministic answers without running a DNS server; the
+// answers are always validated by resolveHost.
+var lookupIPs = func(ctx context.Context, resolver *net.Resolver, host string) ([]net.IP, error) {
+	addrs, err := resolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	ips := make([]net.IP, 0, len(addrs))
+	for _, addr := range addrs {
+		ips = append(ips, addr.IP)
+	}
+	return ips, nil
+}
+
+// resolveHost resolves host and returns its validated IPs: it fails closed when
+// resolution fails, returns nothing, or when ANY answer is a blocked address.
+func resolveHost(ctx context.Context, resolver *net.Resolver, host string) ([]net.IP, error) {
+	return egress.ResolveAndValidateHostFunc(ctx, func(ctx context.Context, host string) ([]net.IP, error) {
+		return lookupIPs(ctx, resolveWith(resolver), host)
+	}, host)
+}
+
+// validateHostNotBlocked rejects host when it is a blocked IP literal or when
+// any address it resolves to is blocked. It is the shared SSRF predicate of the
+// pre-flight check, the redirect policy and the dialer.
+func validateHostNotBlocked(ctx context.Context, resolver *net.Resolver, host string) error {
+	if ip := net.ParseIP(host); ip != nil {
+		if egress.IsBlockedIP(ip) {
+			return fmt.Errorf("blocked access to private IP address: %s", ip)
+		}
+		return nil
+	}
+	// resolveHost fails closed on resolution failure, on an empty answer and on
+	// any blocked address.
+	_, err := resolveHost(ctx, resolver, host)
+	return err
+}
+
+// getHTTPClient returns the configured HTTP client, or builds one whose
+// transport refuses to dial non-public destinations.
+//
+// When SSRF protection is enabled the dialer always validates the dialed
+// address (also in proxy mode, where the dialed address is the proxy itself)
+// and CheckRedirect revalidates every redirect destination, so a redirect to
+// 169.254.169.254 or to an internal host fails before the connection is made.
+func getHTTPClient(cfg *Config) (*http.Client, error) {
 	if cfg.HTTPClient != nil {
-		return cfg.HTTPClient
+		return cfg.HTTPClient, nil
+	}
+
+	if proxyConfigured() && !cfg.SkipSSRFCheck && !cfg.AllowProxy {
+		return nil, errors.New(
+			"an HTTP(S) proxy is configured; destination egress must be enforced by the proxy (see libs/toolkit/egress) — set Config.AllowProxy=true only with a trusted egress-enforcing proxy")
 	}
 
 	transport := &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
 	}
-
-	// Only add the SSRF-safe dialer when protection is enabled AND the
-	// environment does NOT route requests through an HTTP proxy. When a
-	// proxy is configured (e.g. HTTPS_PROXY=http://squid.squid.svc:8080),
-	// Go's transport calls DialContext for the connection TO the proxy —
-	// the proxy's own address may be a private IP (e.g. squid.squid.svc
-	// → 10.43.192.93). SSRF protection for the actual target is handled
-	// upstream: webfetch uses the pre-flight checkSSRF.
-	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://example.com", nil)
-	if !cfg.SkipSSRFCheck && proxyForURL(req) == nil {
-		transport.DialContext = ssrfSafeDialer
+	if !cfg.SkipSSRFCheck {
+		transport.DialContext = ssrfSafeDialerFor(cfg.Resolver)
 	}
 
-	return &http.Client{
+	client := &http.Client{
 		Transport: transport,
 		Timeout:   cfg.Timeout,
 	}
+	if !cfg.SkipSSRFCheck {
+		client.CheckRedirect = ssrfRedirectPolicy(cfg.Resolver)
+	}
+	return client, nil
+}
+
+// proxyFromEnvironment resolves the proxy for a request. It is a package var so
+// tests can simulate a proxy-configured environment: http.ProxyFromEnvironment
+// caches the process environment on first use.
+var proxyFromEnvironment = http.ProxyFromEnvironment
+
+// proxyConfigured reports whether the environment selects an HTTP(S) proxy for
+// outbound requests.
+func proxyConfigured() bool {
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://example.com", nil)
+	if err != nil {
+		return false
+	}
+	return proxyForURL(req) != nil
 }
 
 // proxyForURL returns the proxy URL that would be used for the given request,
-// or nil if no proxy is configured. Delegates to http.ProxyFromEnvironment.
+// or nil if no proxy is configured.
 func proxyForURL(req *http.Request) *url.URL {
-	u, _ := http.ProxyFromEnvironment(req)
+	u, _ := proxyFromEnvironment(req)
 	return u
 }
 
-// ssrfSafeDialer is a DialContext function that resolves the target hostname
-// and blocks connections to private/routed IP addresses.
-func ssrfSafeDialer(ctx context.Context, network, addr string) (net.Conn, error) {
-	host, port, err := net.SplitHostPort(addr)
-	if err != nil {
-		host = addr
-	}
-	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-	if err != nil {
-		return nil, fmt.Errorf("failed to resolve %s: %w", host, err)
-	}
-	for _, ip := range ips {
-		if isPrivateIP(ip.IP) {
-			return nil, fmt.Errorf("blocked access to private IP address: %s (host: %s)", ip.IP, host)
+// ssrfRedirectPolicy revalidates every redirect destination: scheme, userinfo,
+// and the resolved IPs (an IP-literal host is checked directly).
+func ssrfRedirectPolicy(resolver *net.Resolver) func(*http.Request, []*http.Request) error {
+	return func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return errors.New("web_fetch: too many redirects")
 		}
+		if _, err := validateFetchURL(req.URL.String()); err != nil {
+			return err
+		}
+		host := req.URL.Hostname()
+		if err := validateHostNotBlocked(req.Context(), resolver, host); err != nil {
+			return fmt.Errorf("web_fetch: redirect target %q failed SSRF validation: %w", host, err)
+		}
+		return nil
 	}
-	var d net.Dialer
-	return d.DialContext(ctx, network, net.JoinHostPort(host, port))
+}
+
+// ssrfSafeDialer is the default DialContext: it validates the destination and
+// dials the validated IP (never the hostname), which closes the DNS-rebinding
+// window between check and dial.
+func ssrfSafeDialer(ctx context.Context, network, addr string) (net.Conn, error) {
+	return ssrfSafeDialerFor(nil)(ctx, network, addr)
+}
+
+// ssrfSafeDialerFor builds a DialContext bound to resolver (nil means
+// dialResolver).
+func ssrfSafeDialerFor(resolver *net.Resolver) func(context.Context, string, string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			host, port = addr, ""
+		}
+		if ip := net.ParseIP(host); ip != nil {
+			if err := validateHostNotBlocked(ctx, resolver, host); err != nil {
+				return nil, err
+			}
+		} else {
+			// Any blocked answer fails closed, which defeats DNS rebinding.
+			ips, resolveErr := resolveHost(ctx, resolver, host)
+			if resolveErr != nil {
+				return nil, resolveErr
+			}
+			// Dial the validated IP, not the hostname; TLS SNI and the Host
+			// header are derived from the URL by http.Transport.
+			host = ips[0].String()
+		}
+		var d net.Dialer
+		return d.DialContext(ctx, network, net.JoinHostPort(host, port))
+	}
+}
+
+// resolveWith returns resolver, or the package default when nil.
+func resolveWith(resolver *net.Resolver) *net.Resolver {
+	if resolver != nil {
+		return resolver
+	}
+	return dialResolver
 }

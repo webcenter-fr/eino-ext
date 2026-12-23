@@ -15,8 +15,12 @@ SHELL = /usr/bin/env bash -o pipefail
 .SHELLFLAGS = -ec
 
 .PHONY: lint
-lint:
+lint: check-ci-pins
 	golangci-lint run ./...
+
+.PHONY: check-ci-pins
+check-ci-pins: ## Verify every GitHub Actions `uses:` reference is pinned to a commit SHA.
+	bash scripts/check_ci_pins.sh
 
 .PHONY: check-components
 check-components:

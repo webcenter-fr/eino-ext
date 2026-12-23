@@ -266,6 +266,102 @@ Design points:
   quantiles and units, and compares AQE initial/final views only when explicit
   `== Initial Plan ==` / `== Final Plan ==` markers exist.
 
+### 3.2 `github` — the intentional local-clone trust model (SEC-004)
+
+`components/tool/github` is deliberately split in two halves:
+
+| Half | Tools | Gate |
+|---|---|---|
+| remote API (the outside world) | `issue_*`, `pr_*`, `release_create`, `branch_create`, `repo_settings_update`, `webhook_upsert`, `commit_push`, … | gated write tools (`WriteToolNames()`) |
+| local session clone (scratch space) | `repo_clone`, `repo_pull`, `file_write`, `file_edit`, `file_delete`, `file_copy`, `file_move`, `branch_checkout` | **intentionally ungated** |
+
+**The design decision.** The clone lives under the session workspace
+(`libs/toolkit/workspace`), is discarded with the session, and reaches a remote
+**only** through `github_commit_push` — the single gated persistence point.
+Gating the eight local mutations would not add security: the agent can produce
+the same bytes through `shell_exec` inside the same sandbox, and the repository
+content is model-controlled anyway, so the only trustworthy decision is the one
+taken *at push time* (diff review + host authorization). What the tools do
+guarantee is **confinement**: `fileutil.ValidateRelativePath` /
+`ResolveSymlinkSafe` keep every write inside the session clone, and `.git` paths
+are rejected.
+
+```mermaid
+flowchart LR
+    LLM["model"] --> CLONE["github_repo_clone / repo_pull<br/>(ungated, network read)"]
+    LLM --> LOCAL["github_file_write / edit / delete / copy / move<br/>github_branch_checkout<br/>(ungated — session clone only)"]
+    LOCAL --> WS[("session clone<br/>workspace.Store")]
+    CLONE --> WS
+    WS --> PUSH{"github_commit_push<br/>GATED: Policy → dry-run → confirmed → ExecutionAuthorizer"}
+    PUSH -- allow --> REMOTE[("GitHub remote")]
+    PUSH -- deny --> REJ["rejected + audit(rejected)"]
+```
+
+`TestLocalMutationToolsAreIntentionallyUngated` pins the contract: those eight
+tools stay in the read-only set **and** out of `WriteToolNames()`. Changing this
+list means changing the trust model — the MCP server operators rely on it.
+
+### 3.3 `websearch` — SSRF-hardened `web_fetch` (SEC-006)
+
+`components/tool/websearch` resolves the destination itself and then dials the
+**validated IP**, so DNS rebinding between the pre-flight check and the
+connection cannot redirect the request into the local network:
+
+- `checkSSRF` uses `net.ParseIP` for literal IPs and `egress.IsBlockedIP`
+  semantics; hostnames go through `egress.ResolveAndValidateHostFunc` with the
+  package (`Config.Resolver`) or system resolver — *every* returned address must
+  be public, otherwise the call fails closed.
+- The transport's `DialContext` resolves again and dials a pinned, validated
+  address (`ssrfSafeDialer`), so the TCP connection cannot land on a
+  re-resolved private IP.
+- Redirects are re-evaluated by `ssrfRedirectPolicy` (max 10 hops, scheme +
+  host + IP revalidated on every hop).
+- Blocked ranges are shared with the egress proxy: RFC1918, loopback,
+  link-local (incl. `169.254.169.254`), IPv6 ULA/link-local, CGNAT, unspecified
+  and the other reserved blocks (`egress.BlockedIPRanges`).
+- **Proxy policy.** An environment `HTTP(S)_PROXY` would resolve the real
+  destination and defeat both checks, so with SSRF protection on, `getHTTPClient`
+  refuses to build a client when a proxy is configured **unless**
+  `Config.AllowProxy=true`. Set that flag only when the proxy is itself an
+  egress-enforcing proxy (`libs/toolkit/egress`).
+- `Config.HTTPClient` is the escape hatch for a caller-supplied transport: it
+  then owns SSRF protection entirely. `Config.SkipSSRFCheck` is test-only.
+
+### 3.4 `document/loader/github` — host allowlist, per-host credentials (SEC-002)
+
+`NewGithubLoaderWithConfig(ctx, &github.LoaderConfig{…})` wraps the eino URL
+loader so the GitHub PAT can never be exfiltrated to an attacker-chosen host:
+
+| Field | Meaning |
+|---|---|
+| `Token` | PAT for the default GitHub hosts (`api.github.com`, `raw.githubusercontent.com`) |
+| `GHESHost` / `GHESHostToken` | optional GitHub Enterprise Server host and its own token |
+| `AllowedHosts` | replaces the default allowlist (hostnames only, validated by `validate.Struct`) |
+| `Client` | optional caller-supplied client; when nil a hardened one is built |
+
+Rejected before any request: non-HTTPS schemes, hosts outside the allowlist,
+URL `userinfo` (`https://user@host/…`), and non-443 ports. The hardened client
+has a 60 s timeout, a 10-redirect budget and a `CheckRedirect` hook that
+revalidates every destination and **rebinds the credential to the new host**
+(dropping it when the host left the allowlist). `tokenForHost` keeps the GHES
+token and the github.com token strictly separate. `NewGithubLoader(ctx, token)`
+is the two-argument convenience wrapper.
+
+### 3.5 Credential redaction in error bodies — `grafana` / `copilot` (SEC-007)
+
+Upstream error bodies are attacker-influenced text: a proxy or a malicious
+endpoint can echo the credentials it received. `components/tool/grafana`
+(`(*grafanaClient).errorSecrets`) and `components/model/copilot`
+(`errorSecrets`, `redactErrorBody`) therefore run
+`redact.CredentialLiterals(username, password, bearerToken)` over the body
+**before** it is truncated and before it reaches an error message or a log line.
+`CredentialLiterals(username, password, bearerToken)` returns the raw values
+plus their derived forms (`Bearer <token>`, `base64(user:password)` and
+`Basic <base64>`), and `redact.Literals` scrubs them longest first so a secret
+that contains another secret is not partially left behind, replacing each with
+`redact.Placeholder` (`[REDACTED]`). Truncation happens afterwards, so a
+partially redacted body is never emitted.
+
 
 ---
 
@@ -282,7 +378,8 @@ Three layers, all reused by the MCP servers in `webcenter-fr/go-mcp-platform`. T
 | `types.go` | `OperationType` (create/update/delete/sync/exec), `Phase` (`read`/`dry-run`/`execute`/`rejected`), `MutabilityLevel` |
 | `audit.go` | `AuditEvent{Timestamp, ToolName, CallID, Phase, Operation, Arguments, Result, Error, PolicyPass, Metadata, ApprovalID, ApproverSub, JTI, Decision, Policy, ArgsHash, ArgsTruncated}`, `AuditSink` interface, `AuditSinkFunc`, `LogSink` (logrus), `ChannelSink` (buffered, non-blocking) |
 | `policy.go` | `Policy` interface (`Evaluate(ctx, toolName, params)`), `CELPolicy` + `CELRule{Name, Expression, ToolNames}` (cel-go), `PolicyChain` (first failure stops) |
-| `gate.go` | `GateParams{DryRun, Confirmed}`, `ExtractGateParams(rawJSON)`, `NewWriteToolSet(names)`, `ShouldGateWithAuthorization(ctx, toolName, writeTools, gp, args, auth)`, `ErrGateRequired`, `DryRunGuidance` (exported guidance text appended to dry-run results) |
+| `gate.go` | `GateParams{DryRun, Confirmed}`, `ExtractGateParams(rawJSON)`, `NewWriteToolSet(names)`, `ShouldGateWithAuthorization(ctx, toolName, writeTools, gp, args, auth)`, `GateExecution(ctx, toolName, gp, args, auth) (context.Context, error)` (§4.5), `ErrGateRequired`, `DryRunGuidance` (exported guidance text appended to dry-run results) |
+| `classify.go` | argv command classifier (§4.5): `CommandClass` (`CommandSafe`, `CommandGated` — the zero value, so anything unclassified is gated), `ClassifyCommand(argv)`, `ClassifyPipeline(argvs)`, `SafeCommandNames()`, the read-only allowlist and its per-command argument rules |
 | `authorization.go` | `ExecutionAuthorizer` interface (`AuthorizeExecute(ctx, toolName, args) error` — MUST derive the decision from server-side state, never from args), `ErrExecutionNotAuthorized` (fail-closed sentinel), `WithExecutionAuthorized(ctx, toolName)`, `ExecutionAuthorizedFor(ctx, toolName)` |
 | `ownership.go` | `CheckOwnership(obj)` — detects managed-by annotations (ArgoCD, Helm, Flux, kubectl) and controller owner references |
 | `blocklist.go` | robust command blocklist helpers (shell tool) |
@@ -362,6 +459,92 @@ flowchart TD
 `AllowModelConfirmation` is deliberately **not** used in production paths; the
 MCP servers in `webcenter-fr/go-mcp-platform` do not wire it at all.
 
+### 4.5 Conditional gating for `shell_exec` / `pipe_exec` (argv classification)
+
+Treating *every* command as mutating is unusable: a single `ls` would need a
+dry-run, a `confirmed=true` and a host authorization, so the model routes around
+the gate instead of using it. Since the security audit of 2026-12-23 the gate is
+**conditional** — provably read-only commands execute directly, everything else
+keeps the full gate (rules 3–6 of §4.1).
+
+**Why argv classification is sound.** Both shell backends exec an argv vector
+directly: Kubernetes prefixes `"/usr/bin/env --chdir=<dir> --"`, Dagger uses
+`WithExec`; there is no shell. `>`, `|`, `;`, `&&`, `$(…)` and backticks inside
+an argument are literal argument *text*, never operators, so a read-only command
+cannot write a file, exec another program or open a socket through shell syntax.
+Only commands that do it themselves (`tee`, `-delete`, `sed -i`, `curl`,
+`git fetch`, …) are dangerous — and all of them are gated. The regex
+`CheckBlocklist` still runs on every execution as defense-in-depth; it is **not**
+the authorization boundary.
+
+**Allowlist** (`SafeCommandNames()`) — anything absent defaults to
+`CommandGated`:
+
+| Group | Commands | Argument rules |
+|---|---|---|
+| pure readers / filters | `ls dir pwd cat tac head tail nl wc rev expand unexpand fold fmt column paste join comm cut tr diff cmp base64 hexdump od xxd strings jq echo printf yes true false sleep cal ncal which whereis type md5sum sha1sum sha256sum sha512sum file stat du df free uptime uname whoami id groups logname arch tty ps pgrep pidof grep egrep fgrep zcat bzcat xzcat gzcat` | none — unconditional |
+| write-capable filters | `sort` (`-o`/`--output` gated), `uniq` (second operand = OUTPUT, gated), `tree` (`-o`/`--file` gated), `yq` (`-i`/`--inplace`/`--split-output` gated), `hostname` (operand or `-F` sets the hostname → gated) | gate the argument forms that write a file or mutate host state |
+| pager | `less more` | both backends run with `tty=false`, so the interactive shell escape is inert; `less -o/-O/--log-file` (log-file copy) and every `+cmd` init command (`+!command` shell escape) are additionally gated |
+| `env` | | bare `env` only (any argument runs a command or sets a variable) |
+| `printenv` | | gated when a requested name looks credential-bearing (`redact.IsSensitiveKey`) |
+| `find` | | gated on `-delete -exec -execdir -ok -okdir -fprint -fprint0 -fls -fprintf` |
+| `sed` | | conservative segment analysis: gated on `-i`/`--in-place`, on scripts read from a file (`-f`), on the `w`/`W` write command in every form (`w file`, `wfile`, `s/a/b/wfile`, any delimiter) and on GNU sed's `e` command / `s///e` flag (shell execution). Only simple `s`/`y` scripts with read-only flags (`[0-9gGpPiImM]`) plus a small read-only command set (`p P d D n N g G h H x z = l F q b t T :`) are safe |
+| `tar` | | safe for list mode and create-to-stdout only (`-f -`); a create with a real `-f` target writes a file and is gated, as are `--checkpoint-action`, `--use-compress-program`, `-I`, `--rmt-command` and `--rsh-command` (they execute programs) |
+| `rg` | | gated on `--pre` / `--pre-glob` (executes a preprocessor) |
+| `top` | | safe only as `-b`/`--batch-mode` with a bounded `--iterations` |
+| `git` | | read-only subcommands only (`status diff log show ls-files blame rev-parse describe shortlog grep cat-file rev-list count-objects name-rev merge-base verify-tag whatchanged`) plus `remote -v`, list-only `branch`/`tag` (bare or `--list` patterns; a bare name creates a ref → gated) and `config --get*`; `git grep -O/--open-files-in-pager` executes the pager → gated — `fetch` writes `.git` and is gated |
+
+`argv[0]` may be a bare name or an absolute path inside the trusted system
+directories (`/bin/`, `/usr/bin/`, `/sbin/`, `/usr/sbin/`, `/usr/local/bin/`).
+Anything else (`./ls`, `/workspace/ls`, `/usr/bin/x/y`) is gated: the model
+could have placed that binary.
+
+**`GateExecution`** (`libs/toolkit/safety/gate.go`) is the helper both tools
+call for a gated call, in order:
+
+1. `gp.DryRun` → allow (a preview never touches the world).
+2. not `gp.Confirmed` → `ErrGateRequired`.
+3. `ExecutionAuthorizedFor(ctx, toolName)` → already granted, allow.
+4. real execution: `auth == nil` ⇒ `ErrExecutionNotAuthorized` (**fail closed**);
+   the authorizer denies ⇒ its error, wrapped with the tool name; it allows ⇒
+   `ctx = WithExecutionAuthorized(ctx, toolName)`.
+
+It receives the full `json.RawMessage` of the tool params, so the host
+authorizer sees the exact argv / pipeline — approvals must be bound to that
+hash plus the call ID and a short TTL.
+
+**Conditional gating contract.** `shell_exec` and `pipe_exec` are no longer
+listed in `WriteToolNames()`: the middleware only gates what a tool declares as
+a write tool, and these two now decide per call. They gate themselves **after**
+the blocklist and **before** the first side effect:
+
+* `shell_exec`: `ClassifyCommand(params.Command)` — `CommandSafe` runs, otherwise
+  `GateExecution(ctx, "shell_exec", …)`.
+* `pipe_exec`: `ClassifyPipeline(steps)` — the pipeline is gated when **at least
+  one step** is gated (worst-of); a write-capable step is additionally checked
+  against `ExecutionAuthorizedFor(ctx, "pipe_exec")`, so one approval covers the
+  whole pipeline exactly once and no step is silently downgraded.
+
+```mermaid
+flowchart TD
+    CALL["shell_exec / pipe_exec call"] --> MW["middleware: audit + Policy.Evaluate (all calls)"]
+    MW --> CLS{"ClassifyCommand /<br/>ClassifyPipeline"}
+    CLS -- safe --> RUN["execute + audit(read)"]
+    CLS -- gated --> DRY{"dryRun?"}
+    DRY -- yes --> PREV["preview: class=... , confirmationRequired=true<br/>audit(dry-run)"]
+    DRY -- no --> CONF{"confirmed?"}
+    CONF -- no --> REQ["ErrGateRequired"]
+    CONF -- yes --> AUTH{"ExecutionAuthorizer<br/>(nil ⇒ fail closed)"}
+    AUTH -- "deny" --> NA["ErrExecutionNotAuthorized"]
+    AUTH -- "allow" --> MARK["ctx = WithExecutionAuthorized(ctx, toolName)"]
+    MARK --> RUN2["execute + audit(execute)"]
+```
+
+Host responsibilities: wire `Config.ExecutionAuthorizer` (a `nil` authorizer
+means "dry-run only"), bind an approval to the args hash + call ID with a short
+TTL, and audit denials. The classifier decides *which call needs a human*; it is
+never the approval itself.
+
 ---
 
 ## 5. Conversation memory (history) — `components/memory`
@@ -414,6 +597,18 @@ type Conversation interface {
   TLSSkipVerify, IndexName, MaxWindowSize, MaxWindowTokens, TokenCounter}`.
   Uses `libs/toolkit/osclient.New`.
 
+**Path-traversal hardening (SEC-009).** Both ids come from untrusted callers (an
+HTTP API, an LLM tool argument) and are used as path segments, so every backend
+validates them with `memory.ValidateIDSegment(kind, value)` **before any
+filesystem or network access**. Rejected: `""`, `.`, `..`, any `..` substring,
+`/` and `\`, absolute paths, NUL/control characters, and values longer than
+`MaxIDLength` (128 bytes). `FileMemory` additionally opens its directory once
+with `os.OpenRoot` and performs every operation through that `*os.Root`
+(`root.Stat/MkdirAll/WriteFile/OpenFile/ReadFile/Remove`, plus
+`fs.ReadDir(root.FS(), userDir)` for listings), so even a symlink planted inside
+a tenant directory cannot escape the root. Conversation file paths are stored
+*root-relative* (`<userId>/<id>.jsonl`).
+
 ### 5.3 Session lifecycle — `memory/session`
 
 ```go
@@ -432,6 +627,10 @@ condensed, _ := turn.Condense(ctx)                         // optional anchored 
 turn.CommitAssistant(assistantMsg)                         // persists user + answer, releases lock
 turn.Discard()                                             // drops the pending user message
 ```
+
+`BeginTurn`, `ListConversations` and `DeleteConversation` call
+`memory.ValidateIDSegment` on both ids before delegating to the store, which
+protects non-file backends (OpenSearch, …) exactly like `FileMemory`.
 
 `Turn` is the unit of work between two requests: `BeginTurn → [Condense] →
 Window → agent run → CommitAssistant | Discard`. Condensation is **non-destructive**
@@ -905,16 +1104,16 @@ type SupervisorConfig struct {
 |---|---|---|
 | `validate` | shared go-playground/validator wrapper; LLM-friendly messages | `Struct(s any) error` |
 | `checkup` | connectivity/RBAC probe result types; every component ships `Check()` | `Result{Component, Instance, Status, Error, Message}`, `Results`, `StatusOK/Error/Limited`, `DependencyFailed`, `Merge`, `OK()`, `JSON()` |
-| `safety` | safety primitives (§4.1) | `ShouldGateWithAuthorization`, `ExecutionAuthorizer`, `WithExecutionAuthorized`, `AuditSink`, `CELPolicy`, `CheckOwnership` |
+| `safety` | safety primitives (§4.1, §4.5) | `ShouldGateWithAuthorization`, `GateExecution`, `ClassifyCommand`, `ClassifyPipeline`, `CommandSafe`/`CommandGated`, `SafeCommandNames`, `ExecutionAuthorizer`, `WithExecutionAuthorized`, `ExecutionAuthorizedFor`, `AuditSink`, `CELPolicy`, `CheckOwnership` |
 | `confirm` | per-tool confirmation gate (§4.2) | `RequireConfirmationCtx`, `RequireConfirmationForActionCtx` |
 | `toolutil` | shared tool helpers | `NotFoundError(kind, name, known)`, `CloseMatches(name, known, limit)`, `NotFoundWithCandidatesError(kind, name, scope, candidates, searched, nextStep)`, `MaxCandidates`, `EmptyJSONUnmarshaler[T]()`, `SortedKeys[V]` |
 | `filter` | regex + JSON-selector filtering for tool output | `CompileMatcher(pattern)`, `Matcher`, `Selector`, `Compile(pattern)` |
 | `marshal` | JSON marshaling helpers | `MustMarshal(v)`, `Outputs(outputs)` |
 | `strutil` | string helpers | `Truncate`, `StripMarkdownFences`, `ExtractJSONBlock` |
-| `redact` | generic best-effort secret redaction shared by tool components: key matching, recursive JSON redaction, configured literal scrubbing, URL/JDBC/query text scrubbing | `Placeholder`, `IsSensitiveKey`, `JSON`, `Map`, `Literals`, `Text` |
+| `redact` | generic best-effort secret redaction shared by tool components: key matching, recursive JSON redaction, configured literal scrubbing (longest literal first), credential-literal derivation, URL/JDBC/query text scrubbing | `Placeholder`, `IsSensitiveKey`, `JSON`, `Map`, `Literals`, `CredentialLiterals`, `Text` |
 | `kretry` | retry helper for transient Kubernetes API errors | `Retry(ctx, fn)`, `Do(ctx, backoff, fn)`, `IsTransient(err)`, `DefaultBackoff` |
 | `fileutil` | filesystem safety helpers (path validation, symlink rejection CWE-59/22, binary detection, `.git` exclusion) | `ValidateRelativePath`, `ResolveSymlinkSafe`, `IsWithinPath`, `IsBinary`, `RejectDotGitPath`, `ValidateRootDir`, `CopyDir`, `WalkDirFiles`, `SanitizePathSegment`, `SessionDirName`, `SweepStaleDirs` |
-| `egress` | policy-driven HTTP/HTTPS egress proxy — « local network forbidden by default » (RFC1918, IPv6 ULA, link-local, loopback, CGNAT, unspecified and cloud-metadata blocks) with allowlist; for Dagger containers | `Policy{AllowHosts, AllowCIDRs, AllowLocalNetwork, DefaultDeny}`, `Policy.Allows(host, ip)`, `Policy.ProxyEnv(proxyURL)`, `NewProxy(ctx, pol)`, `Proxy.Serve(ctx, ln)`, `Proxy.Addr`, `Proxy.EnvVars` |
+| `egress` | policy-driven HTTP/HTTPS egress proxy — « local network forbidden by default » (RFC1918, IPv6 ULA, link-local, loopback, CGNAT, unspecified and cloud-metadata blocks) with allowlist; for Dagger containers — plus the shared blocked-IP semantics reused by every SSRF check | `Policy{AllowHosts, AllowCIDRs, AllowLocalNetwork, DefaultDeny}`, `Policy.Allows(host, ip)`, `Policy.ProxyEnv(proxyURL)`, `NewProxy(ctx, pol)`, `Proxy.Serve(ctx, ln)`, `Proxy.Addr`, `Proxy.EnvVars`, `BlockedIPRanges`, `IsBlockedIP(ip)`, `ResolveAndValidateHost(ctx, resolver, host)`, `ResolveAndValidateHostFunc(ctx, lookup, host)`, `LookupIPFunc` |
 | `osclient` | shared constructor for the OpenSearch v4 client across indexer/retriever/loader/memory components | `Config{URLs, Username, Password, TLSSkipVerify}`, `New(ctx, cfg, timeout)` |
 | `dagger` | wrapper around the Dagger engine client (OCI containers, shared cache volumes, egress-proxy bindings, workspace mount/export) | `EngineConfig{RegistryAuth, LogOutput, Workdir}`, `NewClient(ctx, cfg)`, `Client.Container(ctx, baseImage, opts...)`, `WithWorkspace/WithWorkdir/WithCacheVolume/WithProfileCaches/WithEgressPolicy/WithUser/WithRegistryAuth`, `Client.EgressProxyService(ctx, pol)`, `ErrEgressProxyUnavailable`, `Client.ExportWorkspace(ctx, container, hostPath)`, `CacheKeyForProfile/Tool`, `CacheMountsForProfile` |
 | `workspace` | session workspace: layout for GitHub clones and shell sandboxes (Kubernetes shared volume or Dagger mount), plus a secure artifact `Store` implementing `adk/filesystem.Backend` and `contentcomp.Store`, and the offload middleware factory | `Layout{Root, SessionKey, RequireSession, FallbackSessionSegment}`, `NewLayout`, `SessionDir`, `EnsureSessionDir`, `RepoDir`, `Touch`, `StartGC`, `Exists`, `ResolvePath`; `Config`, `DefaultConfig`, `NewStore`, `Store.ReadFile/WriteFile/Edit/List/Glob/Search/Put/Get/DeleteSessionFor/StartGC/Close`, `ErrSessionRequired/ErrInvalidPath/ErrNotFound/ErrFileTooLarge/ErrQuotaExceeded/ErrBinaryContent/ErrResultTooLarge/ErrClosed`, `NewOffloadMiddleware`, `OffloadConfig`, `CheckStore` |
@@ -970,6 +1169,37 @@ flowchart LR
     S --- N
 ```
 
+**Classification and the gate (both backends).** `Invoke` and `InvokeAsStream`
+run, in order: `validate.Struct` → `safety.CheckBlocklist` →
+`enforceCommandGate` → dry-run → backend dispatch. The classifier (§4.5) is
+backend-agnostic — it inspects the argv only — so a safe read-only command runs
+without any gate on Kubernetes and on Dagger alike, while a gated command goes
+through dry-run + `confirmed` + `ExecutionAuthorizer`, keyed on the tool name
+`shell_exec` and bound to the full params JSON (the exact argv). A gated call
+that is not authorized therefore never reaches the Kubernetes API or the Dagger
+engine. The dry-run preview reports `"class": "safe" | "gated"` plus
+`"confirmationRequired": true, "confirmed": <bool>` for gated commands, so the
+model learns what it must ask for without seeing a shell.
+
+**`RawExec` is a trusted primitive, never a tool.** `RawExec` executes an argv
+in the backend and returns raw bytes for a trusted in-process pipeline (the pipe
+tool, the agent compositor). It applies **no** classification, **no** gate and
+**no** redaction: every caller must apply `GateExecution` itself when the argv is
+model-derived. `components/tool/pipe` is such a caller (§4.5).
+
+**Sidecar isolation (SEC-008).** `checkShellIsolation` (run by `Check` and by the
+Pod preflight) refuses any way for the shell container to *read* the agent's
+credentials: every `env.valueFrom.secretKeyRef` and
+`env.valueFrom.configMapKeyRef`, every `envFrom.secretRef` /
+`envFrom.configMapRef`, and any inline `env` whose **name** looks
+credential-bearing (`redact.IsSensitiveKey`, e.g. `GH_TOKEN`,
+`AWS_SECRET_ACCESS_KEY`) is rejected with `ErrSidecarSecurity`. Secret,
+`hostPath`, projected (Secret / service-account token) and every volume other
+than the shared workspace plus a private `emptyDir` are rejected too. The
+sidecar therefore cannot exfiltrate a token that the agent container legitimately
+holds — and `printenv`/`env` in the classifier are safe *because of* this
+invariant.
+
 **Storage contract.** The same named volume must be mounted read-write at the
 **same absolute path and effective `subPath`** in the agent and shell containers
 (normally `/workspace` in both). Access modes constrain nodes and Pods, never
@@ -1015,7 +1245,13 @@ explicitly false, the shell container is non-root with no privilege escalation, 
 read-only rootfs, dropped `ALL` capabilities, no added capabilities, a seccomp
 profile, no `Secret` env/envFrom/volume (including a Secret projected into a
 `projected` volume), no `hostPath`, the Pod has a non-zero `fsGroup`, and both
-containers mount the expected volume at the expected path.
+containers mount the expected volume at the expected path. Env injection is
+refused on every channel (SEC-008): `valueFrom.secretKeyRef`,
+`valueFrom.configMapKeyRef`, `envFrom.secretRef`, `envFrom.configMapRef`, and
+inline `env` values whose **name** looks credential-bearing
+(`redact.IsSensitiveKey`) — an operator can no longer hand the shell a token
+through a ConfigMap or a literal value, which is what made `printenv`/`env` safe
+to classify as read-only (§4.5).
 
 Two mount rules make the token guarantee structural:
 
@@ -1244,6 +1480,24 @@ policy-bound container: `nc -z -w 5 github.com 443` succeeded even though the
 policy denied `github.com`. A hard guarantee requires operator-side
 nftables/iptables or a Kubernetes `NetworkPolicy` on the engine.
 
+**Shared blocked-IP semantics (SEC-006 foundation).** The proxy is no longer the
+only consumer of the « local network is forbidden » rule:
+
+| Symbol | Semantics |
+|---|---|
+| `egress.BlockedIPRanges` | the canonical `[]*net.IPNet` (RFC1918, loopback, link-local incl. `169.254.169.254`, IPv6 ULA/link-local, CGNAT `100.64/10`, unspecified and the other reserved blocks) |
+| `egress.IsBlockedIP(ip)` | membership test on those ranges — the single source of truth for "is this destination local?" |
+| `egress.ResolveAndValidateHost(ctx, resolver, host)` | resolves with the given (`nil` ⇒ system) resolver and returns `(ips, error)`, failing closed when **any** answer is blocked, so a split-horizon DNS answer cannot smuggle a private address |
+| `egress.ResolveAndValidateHostFunc(ctx, lookup, host)` + `LookupIPFunc` | the injectable seam used by tests and by components that own their resolver |
+
+`IsBlockedIP` is deliberately **narrower** than `Policy.Allows`: the proxy keeps
+its own `isLocalIP` plus allowlists (an operator may legitimately allow a
+private host through `AllowHosts`/`AllowCIDRs`), while `IsBlockedIP` is the
+unconditional "never dial this" used by in-process clients. `web_fetch`
+(§3.3) uses it twice — in the pre-flight check and in the dialer that connects to
+the **validated IP**, so a rebinding DNS server cannot win the race between the
+two.
+
 The `dagger` cache presets (`CacheMountsForProfile`, `WithProfileCaches`) return
 toolchain and package-manager paths outside `/workspace`, so a cache volume
 never shadows part of the tree that `ExportWorkspace` copies back.
@@ -1296,7 +1550,10 @@ Every new component/middleware/lib follows:
 
 | Concern | Where | Mechanism |
 |---|---|---|
-| Approval / mutation safety | `libs/toolkit/safety`, `libs/toolkit/confirm`, `components/middleware/safety` | dry-run/confirmed gate + `ExecutionAuthorizer` (host-side) + per-tool second layer; fail closed; audited |
+| Approval / mutation safety | `libs/toolkit/safety`, `libs/toolkit/confirm`, `components/middleware/safety` | argv classifier (§4.5) for conditional gating; dry-run/confirmed gate + `ExecutionAuthorizer` (host-side) + per-tool second layer; fail closed; audited |
+| Network egress / SSRF | `libs/toolkit/egress`, `components/tool/websearch`, `components/document/loader/github` | shared blocked-IP semantics, dial-the-validated-IP, redirect revalidation, host allowlist + per-host credentials |
+| Credential hygiene | `libs/toolkit/redact`, `components/tool/grafana`, `components/model/copilot`, `components/tool/shell` (sidecar isolation) | error bodies redacted before truncation; credentials never reach the shell container |
+| Tenant isolation | `components/memory` (+ `session`, `file`) | `ValidateIDSegment` before any I/O, `os.Root` confinement |
 | Conversation history | `components/memory` (+ `session`, `runner`, `file`, `opensearch`) | `Memory`/`Conversation`, windowing (`SelectWindow`), markers, session turns, adk bridge |
 | Context compaction | `components/middleware/contextopt`, `libs/contentcomp`, `libs/summarizer` | pure optimizer (trim/compress/prune/summarize), deterministic compressors, LLM summarizer |
 | Cost saving & observability | `callbacks/activity`, `libs/costtrack`, `libs/counter`, `libs/modelsdev`, `callbacks/log`, `callbacks/oteltrace`, `libs/otelmetrics` | typed event bus + SSE/Prometheus/OTel, catalog pricing, complexity analysis |
@@ -1338,6 +1595,12 @@ Per tool call:
    protects direct (non-middleware) invocation.
 5. **Audit**: a `safety.AuditEvent` (phase, args, result/error, `PolicyPass`,
    identity metadata) is written to the `AuditSink` (best-effort).
+
+Because `shell_exec` and `pipe_exec` are no longer declared as write tools
+(§4.5), step 3 skips them; they apply the same `GateExecution` helper
+themselves, right after their blocklist check and before the first side effect.
+The middleware remains the audit + policy layer for every call, and the ctx
+grant it produces is consumed identically by the tool-side gate.
 
 The ctx grant mechanism: `WithExecutionAuthorized` stores
 `map[string]struct{}{toolName}` under an unexported ctx key;

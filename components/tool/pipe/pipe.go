@@ -52,8 +52,15 @@ func (t *Tool) Invoke(ctx context.Context, params *Params) (string, error) {
 	if err := t.validateParams(params); err != nil {
 		return "", err
 	}
+
+	gated, gatedSteps := t.classifyPipeline(params)
+	ctx, err := t.enforcePipelineGate(ctx, params, gated)
+	if err != nil {
+		return "", err
+	}
+
 	if params.DryRun {
-		return t.dryRunPreview(params), nil
+		return t.dryRunPreview(params, gated, gatedSteps), nil
 	}
 	return t.runPipeline(ctx, params)
 }
@@ -63,9 +70,16 @@ func (t *Tool) InvokeAsStream(ctx context.Context, params *Params) (*schema.Stre
 	if err := t.validateParams(params); err != nil {
 		return nil, err
 	}
+
+	gated, gatedSteps := t.classifyPipeline(params)
+	ctx, err := t.enforcePipelineGate(ctx, params, gated)
+	if err != nil {
+		return nil, err
+	}
+
 	if params.DryRun {
 		sr, sw := schema.Pipe[string](1)
-		sw.Send(t.dryRunPreview(params), nil)
+		sw.Send(t.dryRunPreview(params, gated, gatedSteps), nil)
 		sw.Close()
 		return sr, nil
 	}
@@ -150,6 +164,54 @@ func (t *Tool) validateParams(params *Params) error {
 		}
 	}
 	return nil
+}
+
+// classifyPipeline returns whether any step requires the gate, plus the indices
+// of the gated steps. A shell step is gated when safety.ClassifyCommand says so;
+// a tool step is gated when its name is in Config.WriteToolNames. A pipeline of
+// only safe steps needs no gate.
+func (t *Tool) classifyPipeline(params *Params) (bool, []int) {
+	var gatedSteps []int
+	for i, step := range params.Steps {
+		switch {
+		case step.Shell != nil:
+			if toolkitsafety.ClassifyCommand(step.Shell.Command) == toolkitsafety.CommandGated {
+				gatedSteps = append(gatedSteps, i)
+			}
+		case step.Tool != nil:
+			if t.writeTools[step.Tool.Name] {
+				gatedSteps = append(gatedSteps, i)
+			}
+		}
+	}
+	return len(gatedSteps) > 0, gatedSteps
+}
+
+// enforcePipelineGate applies the dry-run/confirmed + ExecutionAuthorizer gate
+// at pipeline level when any step is gated. The authorizer receives the full
+// pipeline JSON (every step's command and args), so an approval is bound to the
+// complete pipeline rather than to one step.
+func (t *Tool) enforcePipelineGate(ctx context.Context, params *Params, gated bool) (context.Context, error) {
+	if !gated {
+		return ctx, nil
+	}
+	if t.cfg.AllowModelConfirmation {
+		// INSECURE escape hatch (tests and non-production sandboxes only): the
+		// model-supplied pipeline dryRun/confirmed is trusted without an
+		// ExecutionAuthorizer. Each write tool step keeps its own per-step
+		// switch below.
+		if params.DryRun || params.Confirmed {
+			return ctx, nil
+		}
+		return ctx, toolkitsafety.ErrGateRequired
+	}
+	args, err := json.Marshal(params)
+	if err != nil {
+		return ctx, errors.Wrap(err, "failed to marshal pipeline params for authorization")
+	}
+	return toolkitsafety.GateExecution(ctx, "pipe_exec",
+		toolkitsafety.GateParams{DryRun: params.DryRun, Confirmed: params.Confirmed},
+		args, t.cfg.ExecutionAuthorizer)
 }
 
 func (t *Tool) runPipeline(ctx context.Context, params *Params) (string, error) {
@@ -250,19 +312,11 @@ func (t *Tool) runToolStep(ctx context.Context, step *ToolStep, stdin string) (s
 		if err != nil {
 			return "", false, errors.Wrapf(err, "failed to parse dryRun/confirmed args for write tool %q", step.Name)
 		}
-		var gateErr error
-		if t.cfg.AllowModelConfirmation {
-			switch {
-			case gp.DryRun:
-			case gp.Confirmed:
-			default:
-				gateErr = toolkitsafety.ErrGateRequired
+		if !toolkitsafety.ExecutionAuthorizedFor(ctx, "pipe_exec") {
+			gateErr := t.gateWriteStep(ctx, step.Name, gp, argsJSON)
+			if gateErr != nil {
+				return "", false, gateErr
 			}
-		} else {
-			gateErr = toolkitsafety.ShouldGateWithAuthorization(ctx, step.Name, t.writeTools, gp, json.RawMessage(argsJSON), t.cfg.ExecutionAuthorizer)
-		}
-		if gateErr != nil {
-			return "", false, gateErr
 		}
 		if gp.DryRun {
 			out, err := tl.InvokableRun(execCtx, argsJSON)
@@ -280,7 +334,25 @@ func (t *Tool) runToolStep(ctx context.Context, step *ToolStep, stdin string) (s
 	return out, false, nil
 }
 
-func (t *Tool) dryRunPreview(params *Params) string {
+// gateWriteStep applies the per-step gate for a write tool that was not
+// subsumed by a pipeline-level authorization.
+func (t *Tool) gateWriteStep(ctx context.Context, toolName string, gp toolkitsafety.GateParams, argsJSON string) error {
+	if t.cfg.AllowModelConfirmation {
+		// INSECURE escape hatch (tests and non-production sandboxes only).
+		switch {
+		case gp.DryRun, gp.Confirmed:
+			return nil
+		default:
+			return toolkitsafety.ErrGateRequired
+		}
+	}
+	return toolkitsafety.ShouldGateWithAuthorization(
+		ctx, toolName, t.writeTools, gp, json.RawMessage(argsJSON), t.cfg.ExecutionAuthorizer)
+}
+
+// dryRunPreview renders the pipeline preview. It reports whether the pipeline is
+// gated and which step indices require confirmation.
+func (t *Tool) dryRunPreview(params *Params, gated bool, gatedSteps []int) string {
 	steps := make([]map[string]any, 0, len(params.Steps))
 	for _, s := range params.Steps {
 		switch {
@@ -290,5 +362,10 @@ func (t *Tool) dryRunPreview(params *Params) string {
 			steps = append(steps, map[string]any{"type": "tool", "name": s.Tool.Name, "args": s.Tool.Args})
 		}
 	}
-	return fmt.Sprintf(`{"dryRun": true, "steps": %s}`, string(marshal.MustMarshal(steps)))
+	preview := fmt.Sprintf(`{"dryRun": true, "gated": %t`, gated)
+	if gated {
+		preview += fmt.Sprintf(`, "gatedSteps": %s, "confirmationRequired": true`,
+			string(marshal.MustMarshal(gatedSteps)))
+	}
+	return preview + fmt.Sprintf(`, "steps": %s}`, string(marshal.MustMarshal(steps)))
 }

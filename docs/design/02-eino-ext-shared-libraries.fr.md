@@ -265,6 +265,106 @@ Points de conception :
   les vues AQE initiale/finale que si les marqueurs explicites
   `== Initial Plan ==` / `== Final Plan ==` existent.
 
+### 3.2 `github` — le modèle de confiance assumé du clone local (SEC-004)
+
+`components/tool/github` est délibérément scindé en deux moitiés :
+
+| Moitié | Outils | Porte |
+|---|---|---|
+| API distante (le monde extérieur) | `issue_*`, `pr_*`, `release_create`, `branch_create`, `repo_settings_update`, `webhook_upsert`, `commit_push`, … | write tools gated (`WriteToolNames()`) |
+| clone local de session (espace de travail jetable) | `repo_clone`, `repo_pull`, `file_write`, `file_edit`, `file_delete`, `file_copy`, `file_move`, `branch_checkout` | **volontairement non gated** |
+
+**La décision de conception.** Le clone vit sous le workspace de session
+(`libs/toolkit/workspace`), disparaît avec la session, et n'atteint un dépôt
+distant **que** par `github_commit_push` — l'unique point de persistance gated.
+Gater les huit mutations locales n'apporterait aucune sécurité : l'agent peut
+produire les mêmes octets via `shell_exec` dans le même bac à sable, et le
+contenu du dépôt est de toute façon contrôlé par le modèle ; la seule décision
+digne de confiance est celle prise *au moment du push* (revue du diff +
+autorisation hôte). Ce que les outils garantissent, c'est le **confinement** :
+`fileutil.ValidateRelativePath` / `ResolveSymlinkSafe` gardent chaque écriture à
+l'intérieur du clone de session, et les chemins `.git` sont refusés.
+
+```mermaid
+flowchart LR
+    LLM["modèle"] --> CLONE["github_repo_clone / repo_pull<br/>(non gated, lecture réseau)"]
+    LLM --> LOCAL["github_file_write / edit / delete / copy / move<br/>github_branch_checkout<br/>(non gated — clone de session uniquement)"]
+    LOCAL --> WS[("clone de session<br/>workspace.Store")]
+    CLONE --> WS
+    WS --> PUSH{"github_commit_push<br/>GATED : Policy → dry-run → confirmed → ExecutionAuthorizer"}
+    PUSH -- accord --> REMOTE[("dépôt distant GitHub")]
+    PUSH -- refus --> REJ["rejet + audit(rejected)"]
+```
+
+`TestLocalMutationToolsAreIntentionallyUngated` fige le contrat : ces huit
+outils restent dans l'ensemble lecture seule **et** hors de `WriteToolNames()`.
+Modifier cette liste revient à modifier le modèle de confiance — les opérateurs
+des serveurs MCP en dépendent.
+
+### 3.3 `websearch` — `web_fetch` durci contre le SSRF (SEC-006)
+
+`components/tool/websearch` résout lui-même la destination puis compose le
+**IP validé**, si bien qu'un rebinding DNS entre le contrôle préalable et la
+connexion ne peut pas rediriger la requête vers le réseau local :
+
+- `checkSSRF` utilise `net.ParseIP` pour les IP littérales et la sémantique
+  `egress.IsBlockedIP` ; les noms d'hôte passent par
+  `egress.ResolveAndValidateHostFunc` avec le resolver du package
+  (`Config.Resolver`) ou le resolver système — *toutes* les adresses renvoyées
+  doivent être publiques, sinon l'appel échoue en fail-closed.
+- Le `DialContext` du transport résout à nouveau et compose une adresse épinglée
+  et validée (`ssrfSafeDialer`) : la connexion TCP ne peut pas atterrir sur une
+  IP privée re-résolue.
+- Les redirections sont réévaluées par `ssrfRedirectPolicy` (10 sauts max,
+  schéma + hôte + IP revalidés à chaque saut).
+- Les plages bloquées sont partagées avec le proxy d'egress : RFC1918,
+  loopback, link-local (dont `169.254.169.254`), ULA/link-local IPv6, CGNAT,
+  non spécifié et les autres blocs réservés (`egress.BlockedIPRanges`).
+- **Politique de proxy.** Un `HTTP(S)_PROXY` d'environnement résoudrait la vraie
+  destination et annulerait les deux contrôles ; donc, protection SSRF active,
+  `getHTTPClient` refuse de construire un client si un proxy est configuré,
+  **sauf** avec `Config.AllowProxy=true`. Ce drapeau ne se pose que si le proxy
+  est lui-même un proxy appliquant l'egress (`libs/toolkit/egress`).
+- `Config.HTTPClient` est l'échappatoire pour un transport fourni par
+  l'appelant : il porte alors entièrement la protection SSRF.
+  `Config.SkipSSRFCheck` est réservé aux tests.
+
+### 3.4 `document/loader/github` — allowlist d'hôtes, identifiants par hôte (SEC-002)
+
+`NewGithubLoaderWithConfig(ctx, &github.LoaderConfig{…})` enveloppe le loader
+URL d'eino pour que le PAT GitHub ne puisse jamais être exfiltré vers un hôte
+choisi par l'attaquant :
+
+| Champ | Signification |
+|---|---|
+| `Token` | PAT pour les hôtes GitHub par défaut (`api.github.com`, `raw.githubusercontent.com`) |
+| `GHESHost` / `GHESHostToken` | hôte GitHub Enterprise Server optionnel et son propre token |
+| `AllowedHosts` | remplace l'allowlist par défaut (noms d'hôte seulement, validés par `validate.Struct`) |
+| `Client` | client fourni par l'appelant ; si nil, un client durci est construit |
+
+Refusés avant toute requête : les schémas non HTTPS, les hôtes hors allowlist,
+le `userinfo` d'URL (`https://user@host/…`) et les ports autres que 443. Le
+client durci a un timeout de 60 s, un budget de 10 redirections et un hook
+`CheckRedirect` qui revalide chaque destination et **relie l'identifiant au
+nouvel hôte** (il le retire quand l'hôte sort de l'allowlist). `tokenForHost`
+garde strictement séparés le token GHES et celui de github.com.
+`NewGithubLoader(ctx, token)` est le wrapper de commodité à deux arguments.
+
+### 3.5 Redaction des identifiants dans les corps d'erreur — `grafana` / `copilot` (SEC-007)
+
+Les corps d'erreur amont sont du texte influençable par un attaquant : un proxy
+ou un endpoint malveillant peut renvoyer les identifiants qu'il a reçus.
+`components/tool/grafana` (`(*grafanaClient).errorSecrets`) et
+`components/model/copilot` (`errorSecrets`, `redactErrorBody`) passent donc
+`redact.CredentialLiterals(username, password, bearerToken)` sur le corps
+**avant** la troncature et avant qu'il n'atteigne un message d'erreur ou une
+ligne de log. `CredentialLiterals(username, password, bearerToken)` renvoie les
+valeurs brutes plus leurs formes dérivées (`Bearer <token>`,
+`base64(user:password)` et `Basic <base64>`), et `redact.Literals` les efface en
+commençant par les plus longues — un secret qui en contient un autre n'est pas
+laissé à moitié — en les remplaçant par `redact.Placeholder` (`[REDACTED]`). La
+troncature vient après, donc un corps partiellement redacté n'est jamais émis.
+
 
 ---
 
@@ -282,7 +382,8 @@ l'application hôte portée dans `context.Context` — jamais l'argument
 | `types.go` | `OperationType` (create/update/delete/sync/exec), `Phase` (`read`/`dry-run`/`execute`/`rejected`), `MutabilityLevel` |
 | `audit.go` | `AuditEvent{Timestamp, ToolName, CallID, Phase, Operation, Arguments, Result, Error, PolicyPass, Metadata, ApprovalID, ApproverSub, JTI, Decision, Policy, ArgsHash, ArgsTruncated}`, interface `AuditSink`, `AuditSinkFunc`, `LogSink` (logrus), `ChannelSink` (bufferisé, non bloquant) |
 | `policy.go` | interface `Policy` (`Evaluate(ctx, toolName, params)`), `CELPolicy` + `CELRule{Name, Expression, ToolNames}` (cel-go), `PolicyChain` (premier échec arrête) |
-| `gate.go` | `GateParams{DryRun, Confirmed}`, `ExtractGateParams(rawJSON)`, `NewWriteToolSet(names)`, `ShouldGateWithAuthorization(ctx, toolName, writeTools, gp, args, auth)`, `ErrGateRequired`, `DryRunGuidance` (texte de guidage exporté, ajouté aux résultats dry-run) |
+| `gate.go` | `GateParams{DryRun, Confirmed}`, `ExtractGateParams(rawJSON)`, `NewWriteToolSet(names)`, `ShouldGateWithAuthorization(ctx, toolName, writeTools, gp, args, auth)`, `GateExecution(ctx, toolName, gp, args, auth) (context.Context, error)` (§4.5), `ErrGateRequired`, `DryRunGuidance` (texte de guidage exporté, ajouté aux résultats dry-run) |
+| `classify.go` | classificateur d'argv (§4.5) : `CommandClass` (`CommandSafe`, `CommandGated` — la valeur zéro, donc tout ce qui n'est pas classé est gated), `ClassifyCommand(argv)`, `ClassifyPipeline(argvs)`, `SafeCommandNames()`, l'allowlist lecture seule et ses règles d'arguments par commande |
 | `authorization.go` | interface `ExecutionAuthorizer` (`AuthorizeExecute(ctx, toolName, args) error` — DOIT dériver la décision d'un état serveur, jamais des args), `ErrExecutionNotAuthorized` (sentinelle fail-closed), `WithExecutionAuthorized(ctx, toolName)`, `ExecutionAuthorizedFor(ctx, toolName)` |
 | `ownership.go` | `CheckOwnership(obj)` — détecte les annotations managed-by (ArgoCD, Helm, Flux, kubectl) et les owner references de contrôleurs |
 | `blocklist.go` | helpers de blocklist de commandes robustes (outil shell) |
@@ -363,6 +464,96 @@ flowchart TD
 `AllowModelConfirmation` n'est délibérément **pas** utilisé dans les chemins de
 production ; les serveurs MCP de `webcenter-fr/go-mcp-platform` ne le câblent pas du tout.
 
+### 4.5 Porte conditionnelle pour `shell_exec` / `pipe_exec` (classification d'argv)
+
+Traiter *chaque* commande comme mutative est inutilisable : un simple `ls`
+exigerait un dry-run, un `confirmed=true` et une autorisation hôte, donc le
+modèle contourne la porte au lieu de s'en servir. Depuis l'audit de sécurité du
+2026-12-23 la porte est **conditionnelle** — les commandes prouvablement en
+lecture seule s'exécutent directement, tout le reste conserve la porte complète
+(règles 3–6 du §4.1).
+
+**Pourquoi la classification par argv est saine.** Les deux backends exécutent
+un vecteur d'argv directement : Kubernetes préfixe par
+`"/usr/bin/env --chdir=<dir> --"`, Dagger utilise `WithExec` ; il n'y a pas de
+shell. `>`, `|`, `;`, `&&`, `$(…)` et les backticks dans un argument sont du
+*texte* d'argument, jamais des opérateurs : une commande en lecture seule ne
+peut donc ni écrire un fichier, ni exécuter un autre programme, ni ouvrir une
+socket via une syntaxe shell. Seules les commandes qui le font elles-mêmes
+(`tee`, `-delete`, `sed -i`, `curl`, `git fetch`, …) sont dangereuses — et
+toutes sont gated. Le `CheckBlocklist` (regex) reste appliqué à chaque
+exécution en défense en profondeur ; ce n'est **pas** la frontière
+d'autorisation.
+
+**Allowlist** (`SafeCommandNames()`) — tout ce qui en est absent est
+`CommandGated` par défaut :
+
+| Groupe | Commandes | Règles d'arguments |
+|---|---|---|
+| lecteurs / filtres purs | `ls dir pwd cat tac head tail nl wc rev expand unexpand fold fmt column paste join comm cut tr diff cmp base64 hexdump od xxd strings jq echo printf yes true false sleep cal ncal which whereis type md5sum sha1sum sha256sum sha512sum file stat du df free uptime uname whoami id groups logname arch tty ps pgrep pidof grep egrep fgrep zcat bzcat xzcat gzcat` | aucune — inconditionnel |
+| filtres capables d'écrire | `sort` (`-o`/`--output` gated), `uniq` (second opérande = SORTIE, gated), `tree` (`-o`/`--file` gated), `yq` (`-i`/`--inplace`/`--split-output` gated), `hostname` (un opérande ou `-F` change le hostname → gated) | gate les formes d'arguments qui écrivent un fichier ou mutent l'hôte |
+| pager | `less more` | les deux backends tournent en `tty=false`, l'échappement shell interactif est donc inerte ; `less -o/-O/--log-file` (copie vers un fichier de log) et toute commande initiale `+cmd` (échappement shell `+!command`) sont en plus gated |
+| `env` | | `env` nu uniquement (tout argument exécute une commande ou pose une variable) |
+| `printenv` | | gated si un nom demandé ressemble à un identifiant (`redact.IsSensitiveKey`) |
+| `find` | | gated sur `-delete -exec -execdir -ok -okdir -fprint -fprint0 -fls -fprintf` |
+| `sed` | | analyse conservatrice par segment : gated sur `-i`/`--in-place`, sur les scripts lus depuis un fichier (`-f`), sur la commande d'écriture `w`/`W` sous toutes ses formes (`w file`, `wfile`, `s/a/b/wfile`, n'importe quel délimiteur) et sur la commande `e` / le drapeau `s///e` de GNU sed (exécution shell). Seuls les scripts `s`/`y` simples avec des drapeaux lecture seule (`[0-9gGpPiImM]`) et un petit jeu de commandes lecture seule (`p P d D n N g G h H x z = l F q b t T :`) sont sûrs |
+| `tar` | | sûr uniquement en mode list et en create-vers-stdout (`-f -`) ; un create avec une vraie cible `-f` écrit un fichier et est gated, tout comme `--checkpoint-action`, `--use-compress-program`, `-I`, `--rmt-command` et `--rsh-command` (ils exécutent des programmes) |
+| `rg` | | gated sur `--pre` / `--pre-glob` (exécute un préprocesseur) |
+| `top` | | sûr uniquement en `-b`/`--batch-mode` avec un `--iterations` borné |
+| `git` | | sous-commandes lecture seule uniquement (`status diff log show ls-files blame rev-parse describe shortlog grep cat-file rev-list count-objects name-rev merge-base verify-tag whatchanged`) plus `remote -v`, `branch`/`tag` en listing seul (nus ou motifs `--list` ; un nom nu crée une référence → gated) et `config --get*` ; `git grep -O/--open-files-in-pager` exécute le pager → gated — `fetch` écrit `.git` et reste gated |
+
+`argv[0]` peut être un nom nu ou un chemin absolu dans les répertoires système
+de confiance (`/bin/`, `/usr/bin/`, `/sbin/`, `/usr/sbin/`, `/usr/local/bin/`).
+Tout le reste (`./ls`, `/workspace/ls`, `/usr/bin/x/y`) est gated : le modèle
+aurait pu y placer le binaire.
+
+**`GateExecution`** (`libs/toolkit/safety/gate.go`) est le helper appelé par les
+deux outils pour un appel gated, dans l'ordre :
+
+1. `gp.DryRun` → autorisé (un aperçu ne touche jamais au monde).
+2. pas `gp.Confirmed` → `ErrGateRequired`.
+3. `ExecutionAuthorizedFor(ctx, toolName)` → déjà accordé, autorisé.
+4. exécution réelle : `auth == nil` ⇒ `ErrExecutionNotAuthorized` (**fail
+   closed**) ; l'authorizer refuse ⇒ son erreur, enveloppée avec le nom de
+   l'outil ; il autorise ⇒ `ctx = WithExecutionAuthorized(ctx, toolName)`.
+
+Il reçoit le `json.RawMessage` complet des paramètres, donc l'authorizer hôte
+voit l'argv / le pipeline exact — les approbations doivent être liées à ce hash,
+plus l'identifiant d'appel et un TTL court.
+
+**Contrat de porte conditionnelle.** `shell_exec` et `pipe_exec` ne figurent
+plus dans `WriteToolNames()` : le middleware ne gate que ce qu'un outil déclare
+comme write tool, et ces deux-là décident désormais par appel. Ils se gatent
+eux-mêmes **après** la blocklist et **avant** le premier effet de bord :
+
+* `shell_exec` : `ClassifyCommand(params.Command)` — `CommandSafe` s'exécute,
+  sinon `GateExecution(ctx, "shell_exec", …)`.
+* `pipe_exec` : `ClassifyPipeline(steps)` — le pipeline est gated dès qu'**au
+  moins une étape** l'est (worst-of) ; une étape capable d'écrire est en plus
+  vérifiée via `ExecutionAuthorizedFor(ctx, "pipe_exec")`, si bien qu'une seule
+  approbation couvre tout le pipeline une seule fois et qu'aucune étape n'est
+  rétrogradée silencieusement.
+
+```mermaid
+flowchart TD
+    CALL["appel shell_exec / pipe_exec"] --> MW["middleware : audit + Policy.Evaluate (tous les appels)"]
+    MW --> CLS{"ClassifyCommand /<br/>ClassifyPipeline"}
+    CLS -- safe --> RUN["exécution + audit(read)"]
+    CLS -- gated --> DRY{"dryRun ?"}
+    DRY -- oui --> PREV["aperçu : class=... , confirmationRequired=true<br/>audit(dry-run)"]
+    DRY -- non --> CONF{"confirmed ?"}
+    CONF -- non --> REQ["ErrGateRequired"]
+    CONF -- oui --> AUTH{"ExecutionAuthorizer<br/>(nil ⇒ fail closed)"}
+    AUTH -- "refus" --> NA["ErrExecutionNotAuthorized"]
+    AUTH -- "accord" --> MARK["ctx = WithExecutionAuthorized(ctx, toolName)"]
+    MARK --> RUN2["exécution + audit(execute)"]
+```
+
+Responsabilités de l'hôte : câbler `Config.ExecutionAuthorizer` (un authorizer
+`nil` signifie « dry-run seulement »), lier une approbation au hash des args +
+identifiant d'appel avec un TTL court, et auditer les refus. Le classificateur
+décide *quel appel exige un humain* ; il n'est jamais l'approbation.
+
 ---
 
 ## 5. Mémoire conversationnelle (historique) — `components/memory`
@@ -416,6 +607,20 @@ type Conversation interface {
   Password, TLSSkipVerify, IndexName, MaxWindowSize, MaxWindowTokens,
   TokenCounter}`. Utilise `libs/toolkit/osclient.New`.
 
+**Durcissement contre le path traversal (SEC-009).** Les deux identifiants
+viennent d'appelants non fiables (une API HTTP, un argument d'outil LLM) et
+servent de segments de chemin ; chaque backend les valide donc via
+`memory.ValidateIDSegment(kind, value)` **avant tout accès fichier ou réseau**.
+Rejetés : `""`, `.`, `..`, toute sous-chaîne `..`, `/` et `\`, les chemins
+absolus, les caractères NUL/de contrôle, et les valeurs de plus de
+`MaxIDLength` (128 octets). `FileMemory` ouvre en plus son répertoire une fois
+avec `os.OpenRoot` et effectue toutes ses opérations via ce `*os.Root`
+(`root.Stat/MkdirAll/WriteFile/OpenFile/ReadFile/Remove`, et
+`fs.ReadDir(root.FS(), userDir)` pour les listings) : même un lien symbolique
+planté dans le répertoire d'un tenant ne peut pas sortir de la racine. Les
+chemins des fichiers de conversation sont stockés *relativement à la racine*
+(`<userId>/<id>.jsonl`).
+
 ### 5.3 Cycle de vie de session — `memory/session`
 
 ```go
@@ -434,6 +639,11 @@ condensed, _ := turn.Condense(ctx)                         // résumé ancré op
 turn.CommitAssistant(assistantMsg)                         // persiste user + réponse, libère le verrou
 turn.Discard()                                             // abandonne le message utilisateur en attente
 ```
+
+`BeginTurn`, `ListConversations` et `DeleteConversation` appellent
+`memory.ValidateIDSegment` sur les deux identifiants avant de déléguer au
+store : les backends non fichiers (OpenSearch, …) sont protégés exactement
+comme `FileMemory`.
 
 `Turn` est l'unité de travail entre deux requêtes : `BeginTurn → [Condense] →
 Window → exécution agent → CommitAssistant | Discard`. La condensation est
@@ -919,16 +1129,16 @@ type SupervisorConfig struct {
 |---|---|---|
 | `validate` | wrapper partagé de go-playground/validator ; messages LLM-friendly | `Struct(s any) error` |
 | `checkup` | types de résultat de probe connectivité/RBAC ; chaque composant fournit `Check()` | `Result{Component, Instance, Status, Error, Message}`, `Results`, `StatusOK/Error/Limited`, `DependencyFailed`, `Merge`, `OK()`, `JSON()` |
-| `safety` | primitives de sûreté (§4.1) | `ShouldGateWithAuthorization`, `ExecutionAuthorizer`, `WithExecutionAuthorized`, `AuditSink`, `CELPolicy`, `CheckOwnership` |
+| `safety` | primitives de sûreté (§4.1, §4.5) | `ShouldGateWithAuthorization`, `GateExecution`, `ClassifyCommand`, `ClassifyPipeline`, `CommandSafe`/`CommandGated`, `SafeCommandNames`, `ExecutionAuthorizer`, `WithExecutionAuthorized`, `ExecutionAuthorizedFor`, `AuditSink`, `CELPolicy`, `CheckOwnership` |
 | `confirm` | porte de confirmation par outil (§4.2) | `RequireConfirmationCtx`, `RequireConfirmationForActionCtx` |
 | `toolutil` | helpers d'outils partagés | `NotFoundError(kind, name, known)`, `CloseMatches(name, known, limit)`, `NotFoundWithCandidatesError(kind, name, scope, candidates, searched, nextStep)`, `MaxCandidates`, `EmptyJSONUnmarshaler[T]()`, `SortedKeys[V]` |
 | `filter` | filtrage regex + sélecteur JSON pour la sortie d'outils | `CompileMatcher(pattern)`, `Matcher`, `Selector`, `Compile(pattern)` |
 | `marshal` | helpers de marshaling JSON | `MustMarshal(v)`, `Outputs(outputs)` |
 | `strutil` | helpers de chaînes | `Truncate`, `StripMarkdownFences`, `ExtractJSONBlock` |
-| `redact` | redaction générique et best-effort des secrets, partagée par les composants d'outils : matching de clés, redaction JSON récursive, effacement de littéraux configurés, nettoyage URL/JDBC/query | `Placeholder`, `IsSensitiveKey`, `JSON`, `Map`, `Literals`, `Text` |
+| `redact` | redaction générique et best-effort des secrets, partagée par les composants d'outils : matching de clés, redaction JSON récursive, effacement de littéraux configurés (littéral le plus long d'abord), dérivation de littéraux d'identifiants, nettoyage URL/JDBC/query | `Placeholder`, `IsSensitiveKey`, `JSON`, `Map`, `Literals`, `CredentialLiterals`, `Text` |
 | `kretry` | helper de retry pour les erreurs API Kubernetes transitoires | `Retry(ctx, fn)`, `Do(ctx, backoff, fn)`, `IsTransient(err)`, `DefaultBackoff` |
 | `fileutil` | helpers de sûreté filesystem (validation de chemins, rejet de symlinks CWE-59/22, détection de binaires, exclusion `.git`) | `ValidateRelativePath`, `ResolveSymlinkSafe`, `IsWithinPath`, `IsBinary`, `RejectDotGitPath`, `ValidateRootDir`, `CopyDir`, `WalkDirFiles`, `SanitizePathSegment`, `SessionDirName`, `SweepStaleDirs` |
-| `egress` | proxy egress HTTP/HTTPS par politique — « réseau local interdit par défaut » (blocs RFC1918, ULA IPv6, link-local, loopback, CGNAT, non spécifié et cloud-metadata) avec allowlist ; pour les conteneurs Dagger | `Policy{AllowHosts, AllowCIDRs, AllowLocalNetwork, DefaultDeny}`, `Policy.Allows(host, ip)`, `Policy.ProxyEnv(proxyURL)`, `NewProxy(ctx, pol)`, `Proxy.Serve(ctx, ln)`, `Proxy.Addr`, `Proxy.EnvVars` |
+| `egress` | proxy egress HTTP/HTTPS par politique — « réseau local interdit par défaut » (blocs RFC1918, ULA IPv6, link-local, loopback, CGNAT, non spécifié et cloud-metadata) avec allowlist ; pour les conteneurs Dagger — plus la sémantique partagée d'IP bloquées, réutilisée par tout contrôle SSRF | `Policy{AllowHosts, AllowCIDRs, AllowLocalNetwork, DefaultDeny}`, `Policy.Allows(host, ip)`, `Policy.ProxyEnv(proxyURL)`, `NewProxy(ctx, pol)`, `Proxy.Serve(ctx, ln)`, `Proxy.Addr`, `Proxy.EnvVars`, `BlockedIPRanges`, `IsBlockedIP(ip)`, `ResolveAndValidateHost(ctx, resolver, host)`, `ResolveAndValidateHostFunc(ctx, lookup, host)`, `LookupIPFunc` |
 | `osclient` | constructeur partagé du client OpenSearch v4 entre indexer/retriever/loader/memory | `Config{URLs, Username, Password, TLSSkipVerify}`, `New(ctx, cfg, timeout)` |
 | `dagger` | wrapper du client moteur Dagger (conteneurs OCI, volumes de cache partagés, bindings de proxy egress, montage/export de workspace) | `EngineConfig{RegistryAuth, LogOutput, Workdir}`, `NewClient(ctx, cfg)`, `Client.Container(ctx, baseImage, opts...)`, `WithWorkspace/WithWorkdir/WithCacheVolume/WithProfileCaches/WithEgressPolicy/WithUser/WithRegistryAuth`, `Client.EgressProxyService(ctx, pol)`, `ErrEgressProxyUnavailable`, `Client.ExportWorkspace(ctx, container, hostPath)`, `CacheKeyForProfile/Tool`, `CacheMountsForProfile` |
 | `workspace` | espace de travail de session : layout pour les clones GitHub et les sandboxes shell (volume partagé Kubernetes ou montage Dagger), plus un `Store` d'artefacts sécurisé implémentant `adk/filesystem.Backend` et `contentcomp.Store`, et la fabrique du middleware d'offload | `Layout{Root, SessionKey, RequireSession, FallbackSessionSegment}`, `NewLayout`, `SessionDir`, `EnsureSessionDir`, `RepoDir`, `Touch`, `StartGC`, `Exists`, `ResolvePath` ; `Config`, `DefaultConfig`, `NewStore`, `Store.ReadFile/WriteFile/Edit/List/Glob/Search/Put/Get/DeleteSessionFor/StartGC/Close`, `ErrSessionRequired/ErrInvalidPath/ErrNotFound/ErrFileTooLarge/ErrQuotaExceeded/ErrBinaryContent/ErrResultTooLarge/ErrClosed`, `NewOffloadMiddleware`, `OffloadConfig`, `CheckStore` |
@@ -985,6 +1195,39 @@ flowchart LR
     S --- N
 ```
 
+**Classification et porte (les deux backends).** `Invoke` et `InvokeAsStream`
+exécutent, dans l'ordre : `validate.Struct` → `safety.CheckBlocklist` →
+`enforceCommandGate` → dry-run → dispatch vers le backend. Le classificateur
+(§4.5) est indépendant du backend — il n'inspecte que l'argv — donc une commande
+en lecture seule s'exécute sans porte sur Kubernetes comme sur Dagger, tandis
+qu'une commande gated passe par dry-run + `confirmed` + `ExecutionAuthorizer`,
+indexée sur le nom d'outil `shell_exec` et liée au JSON complet des paramètres
+(l'argv exact). Un appel gated non autorisé n'atteint donc jamais l'API
+Kubernetes ni le moteur Dagger. L'aperçu dry-run indique
+`"class": "safe" | "gated"` et, pour une commande gated,
+`"confirmationRequired": true, "confirmed": <bool>` : le modèle apprend ce qu'il
+doit demander sans jamais voir de shell.
+
+**`RawExec` est une primitive de confiance, jamais un outil.** `RawExec` exécute
+un argv dans le backend et renvoie des octets bruts à un pipeline interne de
+confiance (l'outil pipe, le compositeur de l'agent). Il n'applique **aucune**
+classification, **aucune** porte et **aucune** redaction : chaque appelant doit
+appliquer `GateExecution` lui-même dès que l'argv vient du modèle.
+`components/tool/pipe` est un tel appelant (§4.5).
+
+**Isolation du sidecar (SEC-008).** `checkShellIsolation` (appelé par `Check` et
+par le préflight du Pod) refuse tout moyen pour le conteneur shell de *lire* les
+identifiants de l'agent : chaque `env.valueFrom.secretKeyRef` et
+`env.valueFrom.configMapKeyRef`, chaque `envFrom.secretRef` /
+`envFrom.configMapRef`, et tout `env` inline dont le **nom** ressemble à un
+identifiant (`redact.IsSensitiveKey`, p. ex. `GH_TOKEN`,
+`AWS_SECRET_ACCESS_KEY`) sont rejetés avec `ErrSidecarSecurity`. Les volumes
+Secret, `hostPath`, `projected` (Secret / token de service account) et tout
+volume autre que le workspace partagé et un `emptyDir` privé sont également
+refusés. Le sidecar ne peut donc pas exfiltrer un token que le conteneur agent
+détient légitimement — et c'est *grâce à* cet invariant que `printenv`/`env`
+sont sûrs à classer en lecture seule (§4.5).
+
 **Contrat de stockage.** Le même volume nommé doit être monté en lecture-écriture
 au **même chemin absolu et avec le même `subPath` effectif** dans les conteneurs
 agent et shell (normalement `/workspace` dans les deux). Les modes d'accès
@@ -1035,7 +1278,13 @@ est non-root sans escalade de privilèges, avec rootfs en lecture seule, capacit
 `ALL` retirées, aucune capacité ajoutée, un profil seccomp, aucun `Secret` en
 env/envFrom/volume (y compris un Secret projeté dans un volume `projected`), aucun
 `hostPath`, le Pod a un `fsGroup` non nul, et les deux conteneurs montent le
-volume attendu au chemin attendu.
+volume attendu au chemin attendu. L'injection d'environnement est refusée sur
+tous les canaux (SEC-008) : `valueFrom.secretKeyRef`,
+`valueFrom.configMapKeyRef`, `envFrom.secretRef`, `envFrom.configMapRef`, et les
+`env` inline dont le **nom** ressemble à un identifiant (`redact.IsSensitiveKey`)
+— un opérateur ne peut plus fournir un token au shell via un ConfigMap ou une
+valeur littérale, ce qui est précisément ce qui rend `printenv`/`env` sûrs à
+classer en lecture seule (§4.5).
 
 Deux règles de montage rendent la garantie sur le token structurelle :
 
@@ -1277,6 +1526,24 @@ les dialers directs) l'ignorent et atteignent le réseau sans filtrage. Cela a
 exige des règles nftables/iptables côté opérateur ou un `NetworkPolicy`
 Kubernetes sur le moteur.
 
+**Sémantique partagée des IP bloquées (fondation de SEC-006).** Le proxy n'est
+plus le seul consommateur de la règle « le réseau local est interdit » :
+
+| Symbole | Sémantique |
+|---|---|
+| `egress.BlockedIPRanges` | les `[]*net.IPNet` canoniques (RFC1918, loopback, link-local dont `169.254.169.254`, ULA/link-local IPv6, CGNAT `100.64/10`, non spécifié et les autres blocs réservés) |
+| `egress.IsBlockedIP(ip)` | test d'appartenance à ces plages — l'unique source de vérité pour « cette destination est-elle locale ? » |
+| `egress.ResolveAndValidateHost(ctx, resolver, host)` | résout avec le resolver fourni (`nil` ⇒ système) et renvoie `(ips, error)`, en fail-closed dès que **une** réponse est bloquée : une réponse DNS split-horizon ne peut pas faire passer une adresse privée |
+| `egress.ResolveAndValidateHostFunc(ctx, lookup, host)` + `LookupIPFunc` | la couture injectable utilisée par les tests et les composants qui possèdent leur resolver |
+
+`IsBlockedIP` est délibérément **plus étroit** que `Policy.Allows` : le proxy
+garde son propre `isLocalIP` plus les allowlists (un opérateur peut
+légitimement autoriser un hôte privé via `AllowHosts`/`AllowCIDRs`), alors
+qu'`IsBlockedIP` est le « ne jamais composer cette adresse » inconditionnel des
+clients in-process. `web_fetch` (§3.3) l'utilise deux fois — dans le contrôle
+préalable et dans le dialer qui se connecte à l'**IP validée** — si bien qu'un
+serveur DNS rebindeur ne peut pas gagner la course entre les deux.
+
 Les presets de cache `dagger` (`CacheMountsForProfile`, `WithProfileCaches`)
 retournent des chemins de toolchain et de gestionnaire de paquets hors de
 `/workspace`, afin qu'un volume de cache n'occulte jamais une partie de
@@ -1332,7 +1599,10 @@ Chaque nouveau composant/middleware/lib suit :
 
 | Besoin | Où | Mécanisme |
 |---|---|---|
-| Sûreté d'approbation / mutation | `libs/toolkit/safety`, `libs/toolkit/confirm`, `components/middleware/safety` | porte dry-run/confirmed + `ExecutionAuthorizer` (côté hôte) + seconde couche par outil ; fail closed ; audité |
+| Sûreté d'approbation / mutation | `libs/toolkit/safety`, `libs/toolkit/confirm`, `components/middleware/safety` | classificateur d'argv (§4.5) pour une porte conditionnelle ; porte dry-run/confirmed + `ExecutionAuthorizer` (côté hôte) + seconde couche par outil ; fail closed ; audité |
+| Egress réseau / SSRF | `libs/toolkit/egress`, `components/tool/websearch`, `components/document/loader/github` | sémantique partagée des IP bloquées, dial sur l'IP validée, revalidation des redirections, allowlist d'hôtes et identifiants par hôte |
+| Hygiène des identifiants | `libs/toolkit/redact`, `components/tool/grafana`, `components/model/copilot`, `components/tool/shell` (isolation du sidecar) | corps d'erreur redactés avant troncature ; les identifiants n'atteignent jamais le conteneur shell |
+| Isolation des tenants | `components/memory` (+ `session`, `file`) | `ValidateIDSegment` avant toute I/O, confinement `os.Root` |
 | Historique conversationnel | `components/memory` (+ `session`, `runner`, `file`, `opensearch`) | `Memory`/`Conversation`, fenêtrage (`SelectWindow`), marqueurs, tours de session, pont adk |
 | Compaction de contexte | `components/middleware/contextopt`, `libs/contentcomp`, `libs/summarizer` | optimiseur pur (trim/compress/prune/summarize), compresseurs déterministes, summariseur LLM |
 | Économies de coûts & observabilité | `callbacks/activity`, `libs/costtrack`, `libs/counter`, `libs/modelsdev`, `callbacks/log`, `callbacks/oteltrace`, `libs/otelmetrics` | bus d'événements typé + SSE/Prometheus/OTel, tarification catalogue, analyse de complexité |
@@ -1376,6 +1646,12 @@ Par appel d'outil :
 5. **Audit** : un `safety.AuditEvent` (phase, args, résultat/erreur,
    `PolicyPass`, métadonnées d'identité) est écrit dans l'`AuditSink`
    (best-effort).
+
+Comme `shell_exec` et `pipe_exec` ne sont plus déclarés comme write tools (§4.5),
+l'étape 3 les ignore ; ils appliquent eux-mêmes le même helper `GateExecution`,
+juste après leur contrôle de blocklist et avant le premier effet de bord. Le
+middleware reste la couche audit + politique pour chaque appel, et le grant de
+ctx qu'il produit est consommé à l'identique par la porte côté outil.
 
 Le mécanisme du grant ctx : `WithExecutionAuthorized` stocke
 `map[string]struct{}{toolName}` sous une clé de ctx non exportée ;

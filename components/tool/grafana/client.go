@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"emperror.dev/errors"
+
+	"github.com/webcenter-fr/eino-ext/libs/toolkit/redact"
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/validate"
 )
 
@@ -124,6 +126,12 @@ func isHTTPStatus(err error, code int) bool {
 	return false
 }
 
+// errorSecrets returns every literal form of the configured Grafana token, so
+// error bodies that echo it can be scrubbed before truncation.
+func (c *grafanaClient) errorSecrets() []string {
+	return redact.CredentialLiterals("", "", c.token)
+}
+
 // doRequest executes an HTTP request and returns the raw body.
 // Returns an error for status >= 400. The error is an *httpError carrying the
 // status code; its message includes a truncated response body to avoid leaking
@@ -159,7 +167,10 @@ func (c *grafanaClient) doRequest(ctx context.Context, method, path string, body
 	}
 
 	if resp.StatusCode >= 400 {
-		snippet := string(respBody)
+		// Redact BEFORE truncation: a Grafana instance or intermediary can echo
+		// the Authorization header or a token in the error body, and a size cap
+		// is not redaction (CWE-532 / CWE-200).
+		snippet := redact.Literals(redact.Text(string(respBody)), c.errorSecrets())
 		if len(snippet) > maxErrorBodyLen {
 			snippet = snippet[:maxErrorBodyLen] + "...(truncated)"
 		}
