@@ -10,6 +10,7 @@ They are written in a technical style, in **English and French**, and use
 |---|---|---|---|
 | eino framework & adk | [`01-eino-framework-and-adk.en.md`](./01-eino-framework-and-adk.en.md) | [`01-eino-framework-and-adk.fr.md`](./01-eino-framework-and-adk.fr.md) | The eino framework (`v0.9.24`): component abstractions, `schema.Message`, identifying thinking / tool calls / final answer, streaming, `compose` orchestration, the `adk` subpackage (Agent, Runner, ChatModelAgent, middleware, callbacks), and the eino callback system. |
 | eino-ext shared libraries | [`02-eino-ext-shared-libraries.en.md`](./02-eino-ext-shared-libraries.en.md) | [`02-eino-ext-shared-libraries.fr.md`](./02-eino-ext-shared-libraries.fr.md) | The eino-ext building blocks: safety / approval / mutation machinery, conversation memory (history), context compaction, cost saving & observability, the long-term memory agent, the callbacks, and `libs/` helpers. |
+| OpenSearch logs discovery & pre-filtering | [`03-opensearch-logs-discovery.en.md`](./03-opensearch-logs-discovery.en.md) | [`03-opensearch-logs-discovery.fr.md`](./03-opensearch-logs-discovery.fr.md) | The `components/tool/opensearch` log tools: field discovery (`_mapping` + `_field_caps`, `indexed` / `filterable` / `aggregatable`), log types discovery (ECS `event.dataset` + `service.type`), noise-reducing log search (message normalization, de-duplication, strong/weak/info signals), target index configuration vs per-call override, and the LLM pre-filtering guidance. |
 
 ## Related projects
 

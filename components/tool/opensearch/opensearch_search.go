@@ -72,8 +72,53 @@ func (cfg *SearchConfig) applySearchDefaults() {
 	}
 }
 
-// indexNamePattern matches valid OpenSearch index names (alphanumeric, dash, underscore, dot).
-var indexNamePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]*$`)
+// indexPatternRegexp matches valid OpenSearch index names and index patterns
+// (alphanumeric, dash, underscore, dot, and the `*` wildcard).
+var indexPatternRegexp = regexp.MustCompile(`^[a-zA-Z0-9_*][a-zA-Z0-9._*-]*$`)
+
+// fieldNameRegexp matches valid OpenSearch field names, including multi fields
+// (`message.keyword`) and wildcard patterns (`event.*`).
+var fieldNameRegexp = regexp.MustCompile(`^[a-zA-Z0-9_@.\-*]+$`)
+
+// validateIndexPattern rejects index names and patterns that could corrupt an
+// OpenSearch REST path. Wildcards are allowed so patterns such as `logs-*` are
+// accepted.
+func validateIndexPattern(index string) error {
+	if !indexPatternRegexp.MatchString(index) {
+		return errors.Errorf("invalid index name or pattern %q: must match %s", index, indexPatternRegexp.String())
+	}
+	return nil
+}
+
+// validateIndexPatterns validates every entry of an index list.
+func validateIndexPatterns(indices []string) error {
+	for _, index := range indices {
+		if err := validateIndexPattern(index); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateFieldName rejects field names that could corrupt an OpenSearch REST
+// path or query. Wildcards are allowed so patterns such as `event.*` are
+// accepted.
+func validateFieldName(field string) error {
+	if !fieldNameRegexp.MatchString(field) {
+		return errors.Errorf("invalid field name %q: must match %s", field, fieldNameRegexp.String())
+	}
+	return nil
+}
+
+// validateFieldNames validates every entry of a field list.
+func validateFieldNames(fields []string) error {
+	for _, field := range fields {
+		if err := validateFieldName(field); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 // SearchParams defines the parameters for a single search invocation.
 type SearchParams struct {
@@ -451,20 +496,15 @@ func defaultSearchResultParser(hit map[string]any) (string, error) {
 
 // Invoke executes the search and returns all results as a single string.
 func (t *SearchTool) Invoke(ctx context.Context, params *SearchParams) (result string, err error) {
-	if _, ok := ctx.Deadline(); !ok {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, defaultOpensearchTimeout)
-		defer cancel()
-	}
+	ctx, cancel := withDefaultTimeout(ctx)
+	defer cancel()
 
 	params.applyDefaults(&t.config)
 	if err := validate.Struct(params); err != nil {
 		return "", err
 	}
-	for _, idx := range params.Indices {
-		if !indexNamePattern.MatchString(idx) {
-			return "", errors.Errorf("invalid index name %q: must match pattern %s", idx, indexNamePattern.String())
-		}
+	if err := validateIndexPatterns(params.Indices); err != nil {
+		return "", err
 	}
 
 	var allLines []string
@@ -482,7 +522,7 @@ func (t *SearchTool) Invoke(ctx context.Context, params *SearchParams) (result s
 
 	if len(allLines) == 0 {
 		logrus.Debug("No result found")
-		return "No result found", nil
+		return noResultMessage, nil
 	}
 
 	logrus.Debugf("Retrieved %d results out of %d fetched", len(allLines), total)
@@ -496,10 +536,8 @@ func (t *SearchTool) InvokeAsStream(ctx context.Context, params *SearchParams) (
 	if err := validate.Struct(params); err != nil {
 		return nil, err
 	}
-	for _, idx := range params.Indices {
-		if !indexNamePattern.MatchString(idx) {
-			return nil, errors.Errorf("invalid index name %q: must match pattern %s", idx, indexNamePattern.String())
-		}
+	if err := validateIndexPatterns(params.Indices); err != nil {
+		return nil, err
 	}
 
 	sr, sw := schema.Pipe[string](100)
@@ -509,12 +547,8 @@ func (t *SearchTool) InvokeAsStream(ctx context.Context, params *SearchParams) (
 
 		// Derive a timeout inside the goroutine so it lives as long as
 		// the search itself, not just the InvokeAsStream call frame.
-		searchCtx := ctx
-		if _, ok := ctx.Deadline(); !ok {
-			var cancel context.CancelFunc
-			searchCtx, cancel = context.WithTimeout(ctx, defaultOpensearchTimeout)
-			defer cancel()
-		}
+		searchCtx, cancel := withDefaultTimeout(ctx)
+		defer cancel()
 
 		hasResults := false
 		_, err := t.pitScroll(searchCtx, params, params.MaxResults, func(batchHits []*querydsl.SearchHit) error {
@@ -534,7 +568,7 @@ func (t *SearchTool) InvokeAsStream(ctx context.Context, params *SearchParams) (
 		}
 		if !hasResults {
 			logrus.Debug("No result found")
-			sw.Send("No result found", nil)
+			sw.Send(noResultMessage, nil)
 		}
 	}()
 
