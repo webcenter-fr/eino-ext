@@ -62,14 +62,24 @@ type FieldDiscoveryParams struct {
 	FilterableOnly bool `json:"filterableOnly,omitempty" jsonschema:"description=Return only fields with filterable=true"`
 }
 
-// applyDefaults applies default values for optional fields.
+// applyDefaults applies default values for optional fields. It never appends
+// to the caller's slices so a params value can be reused across invocations.
 func (params *FieldDiscoveryParams) applyDefaults(cfg *FieldDiscoveryConfig) {
 	if len(params.Indices) == 0 && cfg.DefaultIndex != "" {
 		params.Indices = []string{cfg.DefaultIndex}
 	}
-	if params.Prefix != "" {
-		params.Fields = append(params.Fields, fmt.Sprintf("%s*", params.Prefix))
+}
+
+// effectiveFields returns the field patterns to discover: the explicit fields
+// plus the prefix pattern when set. It returns a new slice instead of mutating
+// the parameters.
+func (params *FieldDiscoveryParams) effectiveFields() []string {
+	if params.Prefix == "" {
+		return params.Fields
 	}
+	fields := make([]string, 0, len(params.Fields)+1)
+	fields = append(fields, params.Fields...)
+	return append(fields, params.Prefix+"*")
 }
 
 // validate checks the invocation parameters.
@@ -79,6 +89,13 @@ func (params *FieldDiscoveryParams) validate() error {
 	}
 	if err := validateIndexPatterns(params.Indices); err != nil {
 		return err
+	}
+	if params.Prefix != "" {
+		// The prefix is forwarded to _field_caps as a wildcard pattern, so it
+		// must pass the field name validation too.
+		if err := validateFieldName(params.Prefix + "*"); err != nil {
+			return err
+		}
 	}
 	return validateFieldNames(params.Fields)
 }
@@ -225,19 +242,28 @@ func (t *FieldDiscoveryTool) InvokeAsStream(ctx context.Context, params *FieldDi
 
 // discover runs the discovery and applies the field limits and filters.
 func (t *FieldDiscoveryTool) discover(ctx context.Context, params *FieldDiscoveryParams) (*FieldDiscoveryOutput, error) {
-	// Ask for one extra field so truncation can be reported exactly.
+	// Ask for one extra field so truncation can be reported exactly. Without a
+	// filter, the discovery itself can stop at the cap. With filterableOnly,
+	// the whole schema must be discovered first so the filter runs before the
+	// MaxFields truncation: filtering an already truncated list would drop
+	// filterable fields silently. The HTTP responses are downloaded in full
+	// either way, so this does not change the resource profile.
 	limit := t.config.MaxFields + 1
-	fields, err := osclient.DiscoverFields(ctx, t.client, params.Indices, params.Fields, limit)
+	if params.FilterableOnly {
+		limit = 0 // no cap
+	}
+	fields, err := osclient.DiscoverFields(ctx, t.client, params.Indices, params.effectiveFields(), limit)
 	if err != nil {
 		return nil, err
+	}
+
+	if params.FilterableOnly {
+		fields = filterFilterableFields(fields)
 	}
 
 	truncated := len(fields) > t.config.MaxFields
 	if truncated {
 		fields = fields[:t.config.MaxFields]
-	}
-	if params.FilterableOnly {
-		fields = filterFilterableFields(fields)
 	}
 
 	return &FieldDiscoveryOutput{

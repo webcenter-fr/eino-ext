@@ -174,6 +174,51 @@ func TestFieldDiscoveryToolTruncates(t *testing.T) {
 	assert.True(t, result.Truncated)
 }
 
+func TestFieldDiscoveryToolFilterableOnlyTruncatesAfterFilter(t *testing.T) {
+	t.Parallel()
+
+	fake := newFakeOpenSearch(t, discoveryRoutes())
+	// MaxFields is smaller than the schema, so a filter applied after the
+	// truncation would return a list holding non-filterable fields.
+	toolInst := newDiscoveryTool(t, fake, func(cfg *FieldDiscoveryConfig) { cfg.MaxFields = 2 })
+
+	out, err := toolInst.Invoke(context.Background(), &FieldDiscoveryParams{FilterableOnly: true})
+	require.NoError(t, err)
+
+	var result FieldDiscoveryOutput
+	require.NoError(t, json.Unmarshal([]byte(out), &result))
+	require.Len(t, result.Fields, 2)
+	assert.True(t, result.Truncated)
+	for _, field := range result.Fields {
+		assert.True(t, field.Filterable, "field %s is not filterable", field.Name)
+	}
+	// The alphabetical head of the unfiltered schema holds non-filterable
+	// fields (debug.dump); they must not be returned by a filterableOnly call.
+	_, hasDisabled := indexOfField(result.Fields, "debug.dump")
+	assert.False(t, hasDisabled)
+	_, hasOriginal := indexOfField(result.Fields, "event.original")
+	assert.False(t, hasOriginal)
+}
+
+func TestFieldDiscoveryToolDoesNotMutateParams(t *testing.T) {
+	t.Parallel()
+
+	fake := newFakeOpenSearch(t, discoveryRoutes())
+	toolInst := newDiscoveryTool(t, fake, nil)
+
+	params := &FieldDiscoveryParams{Prefix: "event."}
+	_, err := toolInst.Invoke(context.Background(), params)
+	require.NoError(t, err)
+	assert.Empty(t, params.Fields, "the prefix must not be appended to the caller's Fields slice")
+
+	// A second invocation with the same value must behave identically.
+	first, err := toolInst.Invoke(context.Background(), params)
+	require.NoError(t, err)
+	second, err := toolInst.Invoke(context.Background(), params)
+	require.NoError(t, err)
+	assert.Equal(t, first, second)
+}
+
 func TestFieldDiscoveryToolRejectsInjection(t *testing.T) {
 	t.Parallel()
 

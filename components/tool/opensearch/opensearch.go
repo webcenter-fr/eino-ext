@@ -3,6 +3,7 @@ package opensearch
 import (
 	"context"
 	"encoding/json"
+	"unicode/utf8"
 
 	"emperror.dev/errors"
 	opensearchv4 "github.com/disaster37/opensearch/v4"
@@ -55,5 +56,10 @@ func truncateError(message string) string {
 	if len(message) <= maxLength {
 		return message
 	}
-	return message[:maxLength] + "..."
+	truncated := message[:maxLength]
+	// Back off to the last complete rune so the message stays valid UTF-8.
+	for len(truncated) > 0 && !utf8.ValidString(truncated) {
+		truncated = truncated[:len(truncated)-1]
+	}
+	return truncated + "..."
 }

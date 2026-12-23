@@ -3,7 +3,9 @@ package opensearch
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/disaster37/opensearch/v4/querydsl"
 	"github.com/stretchr/testify/assert"
@@ -619,4 +621,25 @@ func TestQueryTypes(t *testing.T) {
 
 	rq := querydsl.NewRangeQuery("@timestamp")
 	assert.NotNil(t, rq)
+}
+
+// ---------------------------------------------------------------------------
+// TestTruncateError — truncateError must keep the message valid UTF-8.
+func TestTruncateError(t *testing.T) {
+	t.Parallel()
+
+	short := "small error"
+	assert.Equal(t, short, truncateError(short))
+
+	// A message longer than the cap is trimmed and suffixed.
+	long := strings.Repeat("a", 400)
+	assert.Equal(t, strings.Repeat("a", 300)+"...", truncateError(long))
+
+	// A multi-byte rune straddling the cap boundary must not be cut in half:
+	// byte 300 falls in the middle of the first "é" (bytes 299-300).
+	multibyte := strings.Repeat("a", 299) + strings.Repeat("é", 100)
+	truncated := truncateError(multibyte)
+	assert.True(t, utf8.ValidString(truncated), "the truncated message must stay valid UTF-8")
+	assert.True(t, strings.HasSuffix(truncated, "..."))
+	assert.Equal(t, strings.Repeat("a", 299), truncated[:299])
 }
