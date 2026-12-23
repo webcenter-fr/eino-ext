@@ -243,3 +243,72 @@ func TestTemperatureOmittedInMarshalledBody(t *testing.T) {
 		t.Errorf("gpt-6-sol responses body must omit temperature, got %s", b)
 	}
 }
+
+func TestResolveCapability_Exported(t *testing.T) {
+	// The exported ResolveCapability must match the internal resolveCapability.
+	cat := []ModelInfo{
+		{ID: "gpt-6-luna", SupportedEndpoints: []string{"/responses"}, SupportsReasoning: true, ReasoningEfforts: []string{"minimal", "low", "medium", "high", "xhigh"}},
+	}
+
+	got := ResolveCapability("gpt-6-luna", cat)
+	if !got.OmitTemperature {
+		t.Error("expected OmitTemperature=true for gpt-6-luna")
+	}
+	if got.SupportsTemperature() {
+		t.Error("expected SupportsTemperature()=false for gpt-6-luna")
+	}
+	if !got.UsesResponses {
+		t.Error("expected UsesResponses=true for gpt-6-luna")
+	}
+
+	// Without catalog, the table rule still applies.
+	got = ResolveCapability("gpt-6-luna", nil)
+	if !got.OmitTemperature {
+		t.Error("expected OmitTemperature=true for gpt-6-luna (table fallback)")
+	}
+}
+
+func TestResolveCapability_UnionSemantics(t *testing.T) {
+	// When the catalog says a gpt-6 model does NOT support reasoning
+	// (catalog regression) but the table rule says OmitTemperature=true,
+	// the union must still omit temperature — the table protects against
+	// catalog regressions.
+	cat := []ModelInfo{
+		{
+			ID:                 "gpt-6-luna",
+			SupportedEndpoints: []string{"/responses"},
+			SupportsReasoning:  false, // catalog regression: says no reasoning
+		},
+	}
+
+	got := ResolveCapability("gpt-6-luna", cat)
+	if !got.OmitTemperature {
+		t.Error("union semantics: table OmitTemperature=true must win over catalog OmitTemperature=false for gpt-6-luna")
+	}
+
+	// Conversely, when the catalog says reasoning=true but the model is grok
+	// (table says OmitTemperature=false), the catalog path already handles
+	// the grok exception. Verify grok still keeps temperature.
+	cat2 := []ModelInfo{
+		{
+			ID:                 "grok-4.7",
+			SupportedEndpoints: []string{"/responses"},
+			SupportsReasoning:  true,
+		},
+	}
+	got2 := ResolveCapability("grok-4.7", cat2)
+	if got2.OmitTemperature {
+		t.Error("grok-4.7 must keep temperature (catalog grok exception)")
+	}
+}
+
+func TestCapability_SupportsTemperature(t *testing.T) {
+	c := Capability{OmitTemperature: true}
+	if c.SupportsTemperature() {
+		t.Error("OmitTemperature=true → SupportsTemperature() must be false")
+	}
+	c2 := Capability{OmitTemperature: false}
+	if !c2.SupportsTemperature() {
+		t.Error("OmitTemperature=false → SupportsTemperature() must be true")
+	}
+}

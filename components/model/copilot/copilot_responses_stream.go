@@ -52,7 +52,7 @@ func (m *CopilotModel) streamResponses(ctx context.Context, in []*schema.Message
 		if readErr == nil {
 			bodyPreview = redactErrorBody(bodyBytes)
 		}
-		return nil, errors.Errorf("copilot: responses stream returned status %d: %s", resp.StatusCode, bodyPreview)
+		return nil, errors.Errorf("copilot: responses stream request for model %q returned status %d: %s", body.Model, resp.StatusCode, bodyPreview)
 	}
 
 	sr, sw := schema.Pipe[*schema.Message](1)

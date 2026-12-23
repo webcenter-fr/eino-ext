@@ -27,8 +27,10 @@ func TestParseThinkingLevel(t *testing.T) {
 		{"medium", Medium, false},
 		{"high", High, false},
 		{"HIGH", High, false},
-		{"xhigh", "", true},
-		{"minimal", "", true},
+		{"xhigh", XHigh, false},
+		{"XHigh", XHigh, false},
+		{"minimal", Minimal, false},
+		{"Minimal", Minimal, false},
 		{"banana", "", true},
 	}
 	for _, c := range cases {
@@ -58,6 +60,8 @@ func TestReasoningEffort(t *testing.T) {
 		{Low, openai.ReasoningEffortLevelLow, true},
 		{Medium, openai.ReasoningEffortLevelMedium, true},
 		{High, openai.ReasoningEffortLevelHigh, true},
+		{Minimal, openai.ReasoningEffortLevel("minimal"), true},
+		{XHigh, openai.ReasoningEffortLevel("xhigh"), true},
 		{Off, "", false},
 		{ThinkingLevel("bogus"), "", false},
 	}

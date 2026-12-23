@@ -572,7 +572,7 @@ func (m *CopilotModel) sendResponsesRequestOnce(ctx context.Context, payload []b
 	// ... after reading, if we're in the 502 area, this is the responses code path
 	if resp.StatusCode != http.StatusOK {
 		bodyPreview := redactErrorBody(respBody)
-		return nil, errors.Errorf("copilot: responses API returned status %d: %s", resp.StatusCode, bodyPreview)
+		return nil, errors.Errorf("copilot: responses API call for model %q returned status %d: %s", body.Model, resp.StatusCode, bodyPreview)
 	}
 
 	var r responsesResponse
@@ -580,7 +580,7 @@ func (m *CopilotModel) sendResponsesRequestOnce(ctx context.Context, payload []b
 		return nil, errors.Wrap(err, "copilot: failed to decode responses response")
 	}
 	if r.Error != nil {
-		return nil, errors.Errorf("copilot: responses API error: %s (code=%s)", r.Error.Message, r.Error.Code)
+		return nil, errors.Errorf("copilot: responses API error for model %q: %s (code=%s)", body.Model, r.Error.Message, r.Error.Code)
 	}
 
 	return parseResponsesOutput(&r)

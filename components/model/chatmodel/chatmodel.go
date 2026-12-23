@@ -1,9 +1,9 @@
 // Package chatmodel provides a provider-generic factory for constructing an
 // eino model.ToolCallingChatModel from a single, additive Config.
 //
-// It maps a thinking *level* (Off/Low/Medium/High) onto the underlying
-// provider's reasoning configuration and caps output tokens, so the same
-// construction logic can be reused across eino projects regardless of the
+// It maps a thinking *level* (Off/Minimal/Low/Medium/High/XHigh) onto the
+// underlying provider's reasoning configuration and caps output tokens, so the
+// same construction logic can be reused across eino projects regardless of the
 // concrete provider (Ollama, OpenAI, or an OpenAI-compatible "github-copilot"
 // endpoint).
 //
@@ -12,9 +12,11 @@
 // example with components/model/cachestab).
 //
 // Provider notes:
-//   - OpenAI/github-copilot (openai@v0.1.13) supports only Low/Medium/High reasoning
-//     effort. Off means "omit reasoning" (the field is left unset), which keeps
-//     non-reasoning models unaffected.
+//   - OpenAI/github-copilot maps Low/Medium/High onto the openai component's
+//     reasoning effort constants. Minimal and XHigh are gpt-6-family effort
+//     values passed through verbatim (the upstream openai component v0.1.13
+//     does not yet define constants for them). Off means "omit reasoning" (the
+//     field is left unset), which keeps non-reasoning models unaffected.
 //   - Ollama has no reasoning *levels*; it only exposes a boolean "think"
 //     toggle. Any non-Off level therefore collapses to true.
 package chatmodel
@@ -44,6 +46,8 @@ const (
 	// Off disables reasoning. For OpenAI/github-copilot the reasoning effort field is
 	// left unset; for Ollama the think toggle is false.
 	Off ThinkingLevel = "off"
+	// Minimal maps to the provider's minimal reasoning effort (gpt-6 family).
+	Minimal ThinkingLevel = "minimal"
 	// Low maps to the provider's lowest reasoning effort.
 	Low ThinkingLevel = "low"
 	// Medium maps to the provider's medium reasoning effort and is the default
@@ -51,6 +55,8 @@ const (
 	Medium ThinkingLevel = "medium"
 	// High maps to the provider's highest reasoning effort.
 	High ThinkingLevel = "high"
+	// XHigh maps to the provider's extra-high reasoning effort (gpt-6 family).
+	XHigh ThinkingLevel = "xhigh"
 )
 
 // Provider identifies a chat model provider.
@@ -84,14 +90,18 @@ func ParseThinkingLevel(s string) (ThinkingLevel, error) {
 		return Off, nil
 	case "true":
 		return Medium, nil
+	case "minimal":
+		return Minimal, nil
 	case "low":
 		return Low, nil
 	case "medium":
 		return Medium, nil
 	case "high":
 		return High, nil
+	case "xhigh":
+		return XHigh, nil
 	default:
-		return "", errors.Errorf("chatmodel: unknown thinking level: %q", s)
+		return "", errors.Errorf("chatmodel: unknown thinking level: %q (valid: off, minimal, low, medium, high, xhigh)", s)
 	}
 }
 
@@ -113,7 +123,7 @@ type Config struct {
 	Temperature float32 `validate:"gte=0,lte=2" jsonschema:"description=Sampling temperature"`
 
 	// Thinking is the reasoning level. Off omits reasoning.
-	Thinking ThinkingLevel `jsonschema:"description=Reasoning level: off, low, medium, or high"`
+	Thinking ThinkingLevel `jsonschema:"description=Reasoning level: off, minimal, low, medium, high, or xhigh"`
 
 	// MaxOutputTokens caps generated output tokens. 0 leaves the provider
 	// default unset.
@@ -273,17 +283,30 @@ func newOpenAI(ctx context.Context, cfg *Config) (model.ToolCallingChatModel, er
 	return m, nil
 }
 
+// reasoningEffortLevelMinimal and reasoningEffortLevelXHigh are the gpt-6
+// family effort values. The upstream openai component (v0.1.13) and the ACL
+// package (v0.1.17) do not define constants for them, so they are declared
+// locally as ReasoningEffortLevel conversions of the provider wire values.
+const (
+	reasoningEffortLevelMinimal = openai.ReasoningEffortLevel("minimal")
+	reasoningEffortLevelXHigh   = openai.ReasoningEffortLevel("xhigh")
+)
+
 // reasoningEffort maps a ThinkingLevel onto the OpenAI reasoning effort level.
 // It returns ok=false for Off (and any unknown level), signaling the caller to
 // leave the reasoning effort unset.
 func reasoningEffort(l ThinkingLevel) (openai.ReasoningEffortLevel, bool) {
 	switch l {
+	case Minimal:
+		return reasoningEffortLevelMinimal, true
 	case Low:
 		return openai.ReasoningEffortLevelLow, true
 	case Medium:
 		return openai.ReasoningEffortLevelMedium, true
 	case High:
 		return openai.ReasoningEffortLevelHigh, true
+	case XHigh:
+		return reasoningEffortLevelXHigh, true
 	default:
 		return "", false
 	}
