@@ -363,3 +363,32 @@ func TestMergeFieldCaps(t *testing.T) {
 	assert.Equal(t, []string{"b"}, merged.indices)
 	assert.Equal(t, []string{"a"}, merged.nonSearchable)
 }
+
+func TestGetFieldCapsEmptyFieldsDefaultsToWildcard(t *testing.T) {
+	t.Parallel()
+
+	var gotFields string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hasSuffix(r.URL.Path, "/_field_caps") {
+			gotFields = r.URL.Query().Get("fields")
+			writeJSON(w, http.StatusOK, `{"fields": {}}`)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer server.Close()
+
+	client, err := New(context.Background(), Config{URLs: []string{server.URL}}, 0)
+	require.NoError(t, err)
+
+	// Empty fields slice must default to ["*"] so the server does not reject
+	// the request with "specified fields can't be null or empty".
+	_, err = GetFieldCaps(context.Background(), client, []string{"logs-*"}, nil)
+	require.NoError(t, err)
+	assert.Equal(t, "*", gotFields, "empty fields must send fields=* to _field_caps")
+
+	// An explicit fields list must be passed through unchanged.
+	_, err = GetFieldCaps(context.Background(), client, []string{"logs-*"}, []string{"@timestamp", "message"})
+	require.NoError(t, err)
+	assert.Equal(t, "@timestamp,message", gotFields, "explicit fields must be sent as-is")
+}

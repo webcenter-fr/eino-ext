@@ -843,7 +843,8 @@ func xInitiator(in []*schema.Message) string {
 //  3. /v1/messages — Claude native (future).
 //
 // gpt-5.4-nano, gpt-5.4-mini, and gpt-5.5 list only /responses in their
-// supported_endpoints — they must use /responses.
+// supported_endpoints — they must use /responses. gpt-6*/gpt-5.6* are pinned to
+// /chat/completions regardless of what the catalog advertises.
 
 // gpt5ModelPattern matches GPT-N model IDs where N >= 5.
 var gpt5ModelPattern = regexp.MustCompile(`^gpt-(\d+)`)
@@ -874,10 +875,13 @@ func wouldUseResponses(modelID string) bool {
 	if id == "gpt-5-mini" || strings.HasPrefix(id, "gpt-5-mini-") {
 		return false
 	}
-	// All other gpt-N (N>=5) models → /responses. gpt-5.4-nano, gpt-5.4-mini,
-	// and gpt-5.5 list only /responses in their catalog and must not be routed
-	// to /chat/completions.
-	return gptModelNumber(id) >= 5
+	// gpt-6+ → /chat/completions (OpenCode v2 parity; pinned table rules agree).
+	if gptModelNumber(id) >= 6 {
+		return false
+	}
+	// gpt-5 (except gpt-5-mini) → /responses. gpt-5.4-nano, gpt-5.4-mini, gpt-5.5 list
+	// only /responses in their catalog and must not be routed to /chat/completions.
+	return gptModelNumber(id) == 5
 }
 
 // useResponsesAPI returns true when the model should use the Copilot Responses

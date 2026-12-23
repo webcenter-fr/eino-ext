@@ -1,5 +1,46 @@
 # Breaking Changes
 
+## components/model/copilot: GPT-6/GPT-5.6 models now use `/chat/completions` without a session token
+
+`gpt-6*` and `gpt-5.6*` models are pinned to `POST /chat/completions` and no
+longer request a model session token (`POST /models/session`). This matches the
+behavior verified against OpenCode v2: the session endpoint rejects models that
+are absent from its server-side `available_models` list, which previously made
+every `gpt-6-*` call fail with "Requested model not available for session".
+
+Routing is now resolved as follows:
+
+| Model family | Endpoint | Session token |
+|---|---|---|
+| `gpt-6*`, `gpt-5.6*` | `/chat/completions` (pinned over the catalog) | **not required** |
+| `gpt-5`, `gpt-5.4-nano`, `gpt-5.4-mini`, `gpt-5.5`, … | `/responses` | required |
+| `grok-*`, `mai-code-*`, `kimi-*`, `fusion` | unchanged | required |
+| Claude / Gemini | `/chat/completions` | not required |
+
+Standard chat usage needs **no migration**: `Generate`/`Stream` keep their
+signatures and the exported `Capability`, `ResolveCapability`, and
+`CopilotModel.Capability` API is unchanged. Review these behavior changes:
+
+- **Responses-only features are unavailable for `gpt-6*`/`gpt-5.6*`.** The
+  `reasoning.encrypted_content` include and `input_image.file_id` images exist
+  only on `/responses`. A `FileID`-only image now fails fast with
+  `copilot: image FileID requires the /responses endpoint; use URL or Base64Data
+  with /chat/completions`. Use `URL`/`Base64Data` for images, or a
+  `/responses`-routed model such as `gpt-5.5`, when those features are needed.
+- **`ForceChatCompletions` is a no-op for `gpt-6*`/`gpt-5.6*`**, which already
+  route to `/chat/completions`; there is no way to force them back onto
+  `/responses`.
+- **No automatic endpoint fallback** was added: if the API ever rejects a
+  `gpt-6*` chat call, the existing "model not available" retry logic applies and
+  the error is returned instead of silently switching endpoints.
+- **`reasoning_effort` is still sent** (and validated) on the chat path, and
+  `temperature` is still omitted for these reasoning models.
+- `sessionResponse.AvailableModels` is now documented as diagnostics-only and is
+  never used to reject a model locally.
+- Auto-mode and Fusion are unchanged; when `/auto` resolves to a `gpt-6*` model
+  the acquired session token is sent as a harmless header while routing picks
+  `/chat/completions`.
+
 ## shell: Kubernetes sidecar is now the default backend
 
 An empty `shell.Config.Backend` previously selected Dagger and now selects the
