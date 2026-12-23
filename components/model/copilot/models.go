@@ -10,6 +10,8 @@ import (
 
 	"emperror.dev/errors"
 	"github.com/sirupsen/logrus"
+
+	"github.com/webcenter-fr/eino-ext/libs/toolkit/redact"
 )
 
 const maxModelPickerLog = 5
@@ -174,7 +176,7 @@ func listModelsWithClient(ctx context.Context, copilotToken, baseURL string, cli
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, errors.Errorf("copilot: models request returned status %d: %s", resp.StatusCode, redactErrorBody(body))
+		return nil, errors.Errorf("copilot: models request returned status %d: %s", resp.StatusCode, redactErrorBody(body, redact.CredentialLiterals("", "", copilotToken)))
 	}
 
 	// A proxy/gateway error page (HTML, plain text, auth challenge) served with
@@ -182,7 +184,7 @@ func listModelsWithClient(ctx context.Context, copilotToken, baseURL string, cli
 	// instead of silently decoding into an empty model list.
 	var modelsResp copilotModelsResponse
 	if err := json.Unmarshal(body, &modelsResp); err != nil {
-		return nil, errors.Wrapf(err, "copilot: failed to decode models response (content-type %q, body: %s)", resp.Header.Get("Content-Type"), redactErrorBody(body))
+		return nil, errors.Wrapf(err, "copilot: failed to decode models response (content-type %q, body: %s)", resp.Header.Get("Content-Type"), redactErrorBody(body, redact.CredentialLiterals("", "", copilotToken)))
 	}
 
 	var result []ModelInfo

@@ -63,3 +63,21 @@ type Conversation interface {
 // Default in-memory instance with MaxWindowSize=10
 mem := file.GetDefaultMemory()
 ```
+
+## Security
+
+- `Dir` is validated with `fileutil.ValidateRootDir` (absolute, no `..`, not a
+  system directory) and opened once with `os.OpenRoot`; **every** file operation
+  is performed through that `*os.Root`, so no path can escape the configured
+  directory — not even through a symlink planted inside a `<userId>` directory.
+- `userId` and `id` are validated with `memory.ValidateIDSegment` (rejects `""`,
+  `.`, `..`, any `..`, `/`, `\`, absolute paths, control characters, > 128
+  bytes) **before** any filesystem call, so a caller cannot address another
+  tenant's files.
+- Paths are stored root-relative (`<userId>/<id>.jsonl`, activities in
+  `<userId>/<id>.jsonl.activities`).
+- Files are created with mode `0600`, directories with `0750`; the memory
+  directory itself must be writable only by the agent's identity.
+- Host responsibility: treat `Dir` as a tenant boundary (one `FileMemory` per
+  trust domain), and do not run two processes writing the same directory unless
+  they are the same logical session (writes are plain appends, unsynchronized).

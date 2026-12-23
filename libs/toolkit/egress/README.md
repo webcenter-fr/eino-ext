@@ -102,3 +102,26 @@ only to the requesting client as a `403` body.
 
 The proxy runs in the calling process, not in a container. It binds
 `127.0.0.1` only, so only the Dagger host tunnel can reach it.
+
+## Shared blocked-IP semantics (reused by every SSRF check)
+
+The blocked ranges are exported so in-process clients apply the *same* rules as
+the proxy instead of re-implementing them:
+
+```go
+egress.BlockedIPRanges                       // []*net.IPNet, canonical list
+egress.IsBlockedIP(ip)                       // unconditional "never dial this"
+ips, err := egress.ResolveAndValidateHost(ctx, resolver, host)              // resolver nil ⇒ system
+ips, err := egress.ResolveAndValidateHostFunc(ctx, myLookup, host)          // injectable LookupIPFunc
+```
+
+- `ResolveAndValidateHost` fails closed as soon as **any** answer is blocked, so
+  a split-horizon or rebinding DNS server cannot smuggle a private address past
+  a single "first answer" check.
+- `IsBlockedIP` is deliberately **narrower** than `Policy.Allows`: the proxy
+  additionally honors `AllowHosts`/`AllowCIDRs`, so an operator can allow a
+  private host explicitly, while `IsBlockedIP` stays the unconditional rule for
+  components that resolve and dial themselves (see `components/tool/websearch`,
+  which dials the validated IP).
+- `net.Resolver` values must not be shared with a caller that can mutate them;
+  pass `nil` to use the system resolver.

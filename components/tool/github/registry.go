@@ -13,8 +13,29 @@ import (
 type toolConstructor func(context.Context, *baseTool) (tool.InvokableTool, error)
 
 // readOnlyConstructors lists all GitHub tools that execute without the
-// safety middleware's dry-run/confirmed gate (read-only API tools, local
-// clone/pull tools, and local clone file tools).
+// safety middleware's dry-run/confirmed gate: read-only API tools, plus the
+// local clone/pull, local file and branch-checkout tools.
+//
+// SEC-004 SECURITY MODEL — INTENTIONAL DESIGN, NOT AN OVERSIGHT (user-approved):
+//
+// The local-clone tools (github_repo_clone, github_repo_pull,
+// github_file_write, github_file_edit, github_file_delete, github_file_copy,
+// github_file_move, github_branch_checkout) DO mutate files, but only inside
+// the session-scoped ephemeral clone at
+// <CloneDir>/<session>/<owner>/<repo> — never a production system. That clone
+// is session scratch shared with the shell tools, so mutating it carries the
+// same trust level as a shell command writing to the workspace, and path
+// containment (the clone path is fixed at tool creation, derived from the
+// session, and validated per call) bounds the blast radius.
+//
+// github_commit_push is the single gated remote-persistence point: it is the
+// only local action that publishes to GitHub, so it alone requires
+// dry-run/confirmed + host authorization (see WriteToolNames).
+//
+// Therefore: do NOT add Confirmed/gate calls to those 8 tools, and do NOT move
+// them into writeConstructors. Any tool that writes outside the session clone
+// MUST be built from writeConstructors so this invariant keeps holding; the
+// contract test TestLocalMutationToolsAreIntentionallyUngated pins it.
 var readOnlyConstructors = []toolConstructor{
 	func(ctx context.Context, b *baseTool) (tool.InvokableTool, error) {
 		return newInstanceListTool(ctx, b.knownInstances)
@@ -25,13 +46,14 @@ var readOnlyConstructors = []toolConstructor{
 	func(ctx context.Context, b *baseTool) (tool.InvokableTool, error) { return newPRGetTool(ctx, b) },
 	func(ctx context.Context, b *baseTool) (tool.InvokableTool, error) { return newOrgRepoListTool(ctx, b) },
 	func(ctx context.Context, b *baseTool) (tool.InvokableTool, error) { return newRepoSearchTool(ctx, b) },
-	// Clone repo is the read action. It clone repo on local temporary storage
+	// Clone into the session-scoped temporary clone (never a production system).
 	func(ctx context.Context, b *baseTool) (tool.InvokableTool, error) { return newRepoCloneTool(ctx, b) },
-	// Pull repo is the read action. It updates an existing clone non-destructively (fast-forward only)
+	// Fast-forward an existing session clone (no remote mutation).
 	func(ctx context.Context, b *baseTool) (tool.InvokableTool, error) { return newRepoPullTool(ctx, b) },
-	// File tools operate on the local clone under <CloneDir>/<session>/<owner>/<repo>
-	// without requiring the confirmation gate. github_commit_push is the single
-	// gated action that persists a batch of local changes.
+	// File tools and branch checkout operate on the session clone under
+	// <CloneDir>/<session>/<owner>/<repo> without the confirmation gate.
+	// github_commit_push is the single gated action that persists local changes
+	// to the remote (see the SEC-004 SECURITY MODEL note above).
 	func(ctx context.Context, b *baseTool) (tool.InvokableTool, error) { return newFileReadTool(ctx, b) },
 	func(ctx context.Context, b *baseTool) (tool.InvokableTool, error) { return newFileSearchTool(ctx, b) },
 	func(ctx context.Context, b *baseTool) (tool.InvokableTool, error) { return newFileListTool(ctx, b) },

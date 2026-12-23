@@ -22,6 +22,7 @@ import (
 	utilexec "k8s.io/client-go/util/exec"
 
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/fileutil"
+	"github.com/webcenter-fr/eino-ext/libs/toolkit/redact"
 )
 
 // executorFactory builds a remotecommand executor for one exec URL.
@@ -341,15 +342,29 @@ func checkShellHardening(shell *corev1.Container, podSecurity *corev1.PodSecurit
 }
 
 // checkShellIsolation rejects agent secret material on the shell container.
+//
+// Beyond Secret volumes and Secret env references it also rejects ConfigMap
+// env references and credential-looking inline values: a model-directed
+// `printenv NAME` in a shell_exec/pipe_exec call would otherwise return the
+// value to the LLM (SEC-008).
 func checkShellIsolation(pod *corev1.Pod, shell *corev1.Container) error {
 	for _, env := range shell.Env {
 		if env.ValueFrom != nil && env.ValueFrom.SecretKeyRef != nil {
 			return errors.Append(ErrSidecarSecurity, errors.Errorf("shell container %q must not read Secret %q through an environment variable", shell.Name, env.ValueFrom.SecretKeyRef.Name))
 		}
+		if env.ValueFrom != nil && env.ValueFrom.ConfigMapKeyRef != nil {
+			return errors.Append(ErrSidecarSecurity, errors.Errorf("shell container %q must not read ConfigMap %q through an environment variable", shell.Name, env.ValueFrom.ConfigMapKeyRef.Name))
+		}
+		if env.Value != "" && redact.IsSensitiveKey(env.Name) {
+			return errors.Append(ErrSidecarSecurity, errors.Errorf("shell container %q: inline env %q looks credential-bearing; keep credentials in the agent container only", shell.Name, env.Name))
+		}
 	}
 	for _, envFrom := range shell.EnvFrom {
 		if envFrom.SecretRef != nil {
 			return errors.Append(ErrSidecarSecurity, errors.Errorf("shell container %q must not import Secret %q with envFrom", shell.Name, envFrom.SecretRef.Name))
+		}
+		if envFrom.ConfigMapRef != nil {
+			return errors.Append(ErrSidecarSecurity, errors.Errorf("shell container %q must not import ConfigMap %q with envFrom", shell.Name, envFrom.ConfigMapRef.Name))
 		}
 	}
 

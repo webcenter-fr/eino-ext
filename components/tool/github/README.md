@@ -171,7 +171,34 @@ tools, mw, err := github.NewAllToolsWithSafety(ctx, configs, &safety.Config{
 - **Path safety**: Clone target always under `Config.CloneDir`; session ids are hashed and owner/repo segments are sanitized (no traversal). `RequireSession` fails closed when no session id is present.
 - **SSRF protection**: Webhook URLs must use HTTPS; loopback/private/metadata IPs are blocked.
 - **Secret redaction**: GitHub tokens are redacted from all tool output.
-- **Confirmation gating**: The 12 GitHub API/branch/commit write tools (`github_branch_create`, `github_release_create`, `github_issue_create`, `github_issue_comment`, `github_pr_create`, `github_pr_comment`, `github_pr_review`, `github_pr_suggest_change`, `github_pr_request_reviewers`, `github_repo_settings_update`, `github_webhook_upsert`, `github_commit_push`) require `Confirmed=true` and host authorization (or `DryRun=true` to preview). Repository clone/pull and local file tools (`github_file_read`, `github_file_search`, `github_file_list`, `github_file_write`, `github_file_edit`, `github_file_delete`, `github_file_copy`, `github_file_move`, `github_branch_checkout`, `github_status`, `github_diff`) are not gated and execute without confirmation; they only mutate the local clone. `github_commit_push` is the single gated action that commits and pushes.
+- **Confirmation gating**: The 12 GitHub API/branch/commit write tools (`github_branch_create`, `github_release_create`, `github_issue_create`, `github_issue_comment`, `github_pr_create`, `github_pr_comment`, `github_pr_review`, `github_pr_suggest_change`, `github_pr_request_reviewers`, `github_repo_settings_update`, `github_webhook_upsert`, `github_commit_push`) require `Confirmed=true` and host authorization (or `DryRun=true` to preview).
+
+### Security model — the local clone is intentionally ungated (audit SEC-004)
+
+The eight tools that only touch the **session-local clone** —
+`github_repo_clone`, `github_repo_pull`, `github_file_write`,
+`github_file_edit`, `github_file_delete`, `github_file_copy`,
+`github_file_move`, `github_branch_checkout` — are **deliberately not gated**
+and are absent from `WriteToolNames()`.
+
+Why this is safe and intentional:
+
+1. The clone lives under the session workspace (`libs/toolkit/workspace`), is
+   discarded with the session, and never reaches a remote on its own.
+2. The **only** path from the clone to a remote is `github_commit_push`, which
+   *is* gated (dry-run → `confirmed` → `ExecutionAuthorizer`) and is where a
+   human/host reviews the diff.
+3. Gating local edits would add no security: the same bytes can be produced
+   through `shell_exec` in the same sandbox, and repository content is
+   model-controlled by definition. The trustworthy decision is taken at push
+   time, not per `file_edit`.
+4. What the tools do guarantee is **confinement**: `fileutil.ValidateRelativePath`
+   / `ResolveSymlinkSafe` keep every write inside the session clone and reject
+   `.git` paths.
+
+Changing this list changes the security model. `TestLocalMutationToolsAreIntentionallyUngated`
+(`registry_test.go`) pins it: those tools must stay in the read-only set and out
+of `WriteToolNames()`.
 - **Timeouts**: Every API call bounded by `Config.Timeout` (default 30s).
 - **Pagination caps**: List/search tools cap results to prevent resource exhaustion.
   List tools fetch every page by default; `perPage` only controls the request

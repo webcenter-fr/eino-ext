@@ -1,10 +1,13 @@
 name: CI
 
+# Triggers are deliberately push-only (plus manual dispatch): the pipeline runs
+# checked-out code through Dagger, so it must never execute with repository
+# secrets in the context of a (potentially fork-controlled) pull request.
 on:
-  pull_request:
   push:
     branches: [main]
     tags: ['v*']
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -17,9 +20,13 @@ jobs:
   ci:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      # All `uses:` references must be pinned to a full commit SHA (see
+      # scripts/check_ci_pins.sh); update them only through Dependabot/Renovate.
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af685 # v4.2.2
         with:
           fetch-depth: 0
+      - name: Check workflow action pins
+        run: bash scripts/check_ci_pins.sh
       - name: Resolve version
         id: v
         run: |
@@ -28,7 +35,7 @@ jobs:
           else
             echo "version=0.0.0-main.$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
           fi
-      - uses: dagger/dagger-for-github@v8.4.1
+      - uses: dagger/dagger-for-github@27b130bf0f79a7f6fbbbe0fbca6760dc9bb40a77 # v8.4.1
         with:
           version: "0.21.12"
           verb: call
@@ -38,22 +45,28 @@ jobs:
             --codecov-token env:CODECOV_TOKEN
             export --path ./ci-out
         env:
-          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
-      - uses: actions/upload-artifact@v4
+          # Never hand the Codecov token to code originating from a pull request.
+          CODECOV_TOKEN: ${{ github.event_name != 'pull_request' && secrets.CODECOV_TOKEN || '' }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: ci-out
           path: ./ci-out
 
+  # The integration suite talks to a paid third-party API. It runs only for
+  # trusted events, behind a protected environment (required reviewers) that
+  # holds the least-privilege COPILOT_INTEGRATION_TOKEN secret.
   integration-test:
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     continue-on-error: true
+    environment: copilot-integration
     steps:
-      - uses: actions/checkout@v4
-      - uses: dagger/dagger-for-github@v8.4.1
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af685 # v4.2.2
+      - uses: dagger/dagger-for-github@27b130bf0f79a7f6fbbbe0fbca6760dc9bb40a77 # v8.4.1
         with:
           version: "0.21.12"
           verb: call
-          args: integration-test --copilot-token env:COPILOT_TOKEN
+          args: integration-test --copilot-token env:COPILOT_INTEGRATION_TOKEN
         env:
-          COPILOT_TOKEN: ${{ secrets.COPILOT_TOKEN }}
+          COPILOT_INTEGRATION_TOKEN: ${{ secrets.COPILOT_INTEGRATION_TOKEN }}

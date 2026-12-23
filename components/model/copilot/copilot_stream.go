@@ -81,7 +81,7 @@ func (m *CopilotModel) Stream(ctx context.Context, in []*schema.Message, opts ..
 		_ = resp.Body.Close()
 		bodyPreview := ""
 		if readErr == nil {
-			bodyPreview = redactErrorBody(bodyBytes)
+			bodyPreview = redactErrorBody(bodyBytes, m.errorSecrets())
 		}
 		return nil, errors.Errorf("copilot: chat completions stream request for model %q returned status %d: %s", body.Model, resp.StatusCode, bodyPreview)
 	}

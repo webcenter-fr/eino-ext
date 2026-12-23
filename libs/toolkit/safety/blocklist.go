@@ -62,6 +62,10 @@ var DefaultCommandBlocklist = []string{
 	`\btee\b`,
 	`\b(?:/usr/bin/|/bin/)?execlineb\b`,
 	`\bopenssl\s+enc\b`,
+	// printenv of a credential-looking variable name is hard-blocked. Other
+	// printenv uses are gated by the classifier (see ClassifyCommand); this
+	// pattern is the second, defense-in-depth layer (SEC-008).
+	`(?i)\bprintenv\s+\w*(token|secret|passwd|password|credential|auth)\w*`,
 }
 
 // CompileBlocklist compiles a list of regex patterns for command blocking.

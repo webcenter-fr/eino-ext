@@ -4,7 +4,6 @@ import (
 	"context"
 	_ "embed"
 	"fmt"
-	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -65,7 +64,10 @@ func (t *WebFetchTool) Invoke(ctx context.Context, params *WebFetchParams) (stri
 	}
 
 	// Fetch the URL using the configured HTTP client.
-	client := getHTTPClient(&t.cfg)
+	client, err := getHTTPClient(&t.cfg)
+	if err != nil {
+		return "", err
+	}
 	body, err := fetchURLWithRetry(ctx, fetchURL, t.cfg.UserAgent, t.cfg.MaxBodySize, client)
 	if err != nil {
 		return "", errors.Wrap(err, "failed to fetch URL")
@@ -207,10 +209,11 @@ func isCloudflareBlock(body []byte) bool {
 			strings.Contains(s, "just a moment") || strings.Contains(s, "ray id"))
 }
 
-// checkSSRF validates a URL against SSRF attacks by resolving the hostname
-// and checking the resolved IP addresses against private/routed ranges.
-// For dial-time protection the default transport in getHTTPClient also performs
-// this check at connect time (to prevent DNS rebinding).
+// checkSSRF validates a URL against SSRF by checking IP-literal hosts directly
+// and resolving hostnames through the shared egress guard, which fails closed
+// when ANY answer is a blocked (non-public) address. Dial-time protection in
+// getHTTPClient additionally pins the validated IP, which defeats DNS
+// rebinding between this check and the connection.
 func checkSSRF(rawURL string) error {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
@@ -222,43 +225,11 @@ func checkSSRF(rawURL string) error {
 		return errors.New("URL has no hostname")
 	}
 
-	ips, err := net.LookupIP(host)
-	if err != nil {
-		return errors.Wrapf(err, "failed to resolve host: %s", host)
-	}
-
-	for _, ip := range ips {
-		if isPrivateIP(ip) {
-			return fmt.Errorf("blocked access to private IP address: %s (host: %s)", ip.String(), host)
-		}
+	if err := validateHostNotBlocked(context.Background(), nil, host); err != nil {
+		return errors.Wrapf(err, "web_fetch: %s", host)
 	}
 
 	return nil
-}
-
-// isPrivateIP checks if an IP address is in a private/routed range.
-func isPrivateIP(ip net.IP) bool {
-	if ip.IsLoopback() {
-		return true
-	}
-	if ip.IsLinkLocalUnicast() {
-		return true
-	}
-	if ip.IsLinkLocalMulticast() {
-		return true
-	}
-	if ip.IsPrivate() {
-		return true
-	}
-	// Also check for IPv4 private ranges not covered by IsPrivate.
-	ip4 := ip.To4()
-	if ip4 != nil {
-		// 169.254.0.0/16 (link-local, sometimes not caught by IsPrivate for IPv4 mapped)
-		if ip4[0] == 169 && ip4[1] == 254 {
-			return true
-		}
-	}
-	return false
 }
 
 // NewWebFetchTool creates a new web_fetch tool.

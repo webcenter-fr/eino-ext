@@ -49,3 +49,20 @@ import "github.com/webcenter-fr/eino-ext/libs/toolkit/safety"
 // The host application (or the safety middleware) marks the tool authorized:
 ctx = safety.WithExecutionAuthorized(ctx, "kubernetes_resource_create")
 ```
+
+## Security expectations for hosts
+
+`confirm` is the per-tool second layer: even if the safety middleware is
+bypassed (a tool invoked directly in a test, a script, another server), real
+execution still requires the host's grant. It is not a substitute for the
+middleware — it validates that *a* grant exists, not who produced it.
+
+- Wire `safety.ExecutionAuthorizer` on the middleware **and** pass the same
+  authorizer to tools that gate themselves (`shell.Config.ExecutionAuthorizer`),
+  so conditional gating (read-only commands ungated, everything else gated) uses
+  one consistent approval source.
+- Approvals must be bound to the args hash + call ID + a short TTL, and derived
+  from server-side state (approval store, signed token, operator policy) — never
+  from the tool arguments or the conversation text.
+- `AllowModelConfirmation` (`components/middleware/safety`) trusts the
+  model-supplied `confirmed=true`; it exists for tests and sandboxes only.

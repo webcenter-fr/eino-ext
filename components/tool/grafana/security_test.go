@@ -2,6 +2,7 @@ package grafana
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -508,4 +509,57 @@ func TestDataSourceDescribeExcludesSecrets(t *testing.T) {
 	assert.NotContains(t, result, "sup3r-secret")
 	assert.Contains(t, result, `\u003credacted\u003e`)
 	assert.Contains(t, result, `"timeField":"@timestamp"`)
+}
+
+// TestErrorBodyRedaction asserts that a non-2xx Grafana response whose body
+// echoes the configured bearer token (raw or "Bearer <token>") is redacted
+// before truncation, so neither the error string nor the typed httpError
+// carries the credential (audit SEC-007 / CWE-532).
+func TestErrorBodyRedaction(t *testing.T) {
+	const token = "glsa_SUPER_SECRET_TOKEN"
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		// The credential sits well inside the retained prefix, followed by
+		// enough padding to force truncation.
+		_, _ = w.Write([]byte(`{"auth":"Bearer ` + token + `","raw":"` + token + `"}` +
+			strings.Repeat("x", maxErrorBodyLen*2)))
+	}))
+	defer server.Close()
+
+	c := &grafanaClient{
+		baseURL:    server.URL,
+		token:      token,
+		httpClient: server.Client(),
+		timeout:    testTimeout,
+	}
+
+	_, _, err := c.doRequest(context.Background(), http.MethodGet, "/api/dashboards/uid/x", nil)
+	if err == nil {
+		t.Fatal("expected an error for the 500 response")
+	}
+
+	if strings.Contains(err.Error(), token) {
+		t.Errorf("error leaks the raw token: %v", err)
+	}
+	if strings.Contains(err.Error(), "Bearer "+token) {
+		t.Errorf("error leaks the bearer form: %v", err)
+	}
+	if !strings.Contains(err.Error(), "<redacted>") {
+		t.Errorf("expected a redaction marker in the error, got: %v", err)
+	}
+
+	var he *httpError
+	if !errors.As(err, &he) {
+		t.Fatalf("expected an *httpError, got %T", err)
+	}
+	if strings.Contains(he.body, token) {
+		t.Errorf("httpError.body leaks the token: %s", he.body)
+	}
+	if len(he.body) > maxErrorBodyLen+len("...(truncated)") {
+		t.Errorf("httpError.body must stay bounded, got %d bytes", len(he.body))
+	}
+	if !isHTTPStatus(err, http.StatusInternalServerError) {
+		t.Error("isHTTPStatus must still match the status code")
+	}
 }

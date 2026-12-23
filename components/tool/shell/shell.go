@@ -2,7 +2,9 @@ package shell
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -189,15 +191,40 @@ func (t *Tool) getTimeout(params *Params) (time.Duration, error) {
 	return defaultExecTimeout, nil
 }
 
+// dryRunPreview renders the preview returned for a dry-run call. It includes the
+// classifier verdict so the model knows whether confirmation (and host
+// authorization) will be required for the real call.
 func (t *Tool) dryRunPreview(params *Params) string {
 	profile := params.Profile
 	if profile == "" {
 		profile = "(auto-detect)"
 	}
-	return fmt.Sprintf(
-		`{"dryRun": true, "command": %v, "profile": %q}`,
-		params.Command, profile,
+	class := toolkitsafety.ClassifyCommand(params.Command)
+	preview := fmt.Sprintf(
+		`{"dryRun": true, "command": %v, "profile": %q, "class": %q`,
+		params.Command, profile, class.String(),
 	)
+	if class == toolkitsafety.CommandGated {
+		preview += `, "confirmationRequired": true, "confirmed": ` + strconv.FormatBool(params.Confirmed)
+	}
+	return preview + "}"
+}
+
+// enforceCommandGate classifies params.Command. Safe read-only commands pass
+// without any gate. Gated commands go through the dry-run/confirmed +
+// host ExecutionAuthorizer gate (tool name "shell_exec"); approval is bound
+// to the exact argv because the full params JSON is handed to the authorizer.
+func (t *Tool) enforceCommandGate(ctx context.Context, params *Params) (context.Context, error) {
+	if toolkitsafety.ClassifyCommand(params.Command) == toolkitsafety.CommandSafe {
+		return ctx, nil
+	}
+	args, err := json.Marshal(params)
+	if err != nil {
+		return ctx, errors.Wrap(err, "failed to marshal shell params for authorization")
+	}
+	return toolkitsafety.GateExecution(ctx, "shell_exec",
+		toolkitsafety.GateParams{DryRun: params.DryRun, Confirmed: params.Confirmed},
+		args, t.cfg.ExecutionAuthorizer)
 }
 
 // Invoke runs the shell command and returns its output.
@@ -207,6 +234,11 @@ func (t *Tool) Invoke(ctx context.Context, params *Params) (string, error) {
 	}
 
 	if err := toolkitsafety.CheckBlocklist(t.blocklist, params.Command); err != nil {
+		return "", err
+	}
+
+	ctx, err := t.enforceCommandGate(ctx, params)
+	if err != nil {
 		return "", err
 	}
 
@@ -246,6 +278,11 @@ func (t *Tool) InvokeAsStream(ctx context.Context, params *Params) (*schema.Stre
 		return nil, err
 	}
 
+	ctx, err := t.enforceCommandGate(ctx, params)
+	if err != nil {
+		return nil, err
+	}
+
 	if params.DryRun {
 		return schema.StreamReaderFromArray([]string{t.dryRunPreview(params)}), nil
 	}
@@ -274,9 +311,14 @@ func (t *Tool) InvokeAsStream(ctx context.Context, params *Params) (*schema.Stre
 
 // RawExec runs a command in the sandbox and returns its raw stdout, stderr and
 // exit code. It is a trusted, gate-free primitive for compositors (e.g. the
-// pipe tool): the blocklist is always enforced, but dry-run and output
-// filtering are the caller's responsibility. It is NOT intended for direct
-// end-user invocation.
+// pipe tool) and is never exposed as a tool.
+//
+// RawExec deliberately performs NO authorization: it enforces only the
+// command blocklist. Callers MUST classify and gate the command first with
+// safety.ClassifyCommand + safety.GateExecution (the pipe tool does this at
+// pipeline level) before calling it; skipping that step is a bypass of the
+// dry-run/confirmed + ExecutionAuthorizer contract. Dry-run previews and
+// output filtering are likewise the caller's responsibility.
 func (t *Tool) RawExec(ctx context.Context, params RawExecParams) (stdout, stderr string, exitCode int, err error) {
 	if err := validateCommand(params.Command); err != nil {
 		return "", "", -1, err

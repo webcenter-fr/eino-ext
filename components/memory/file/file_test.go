@@ -1,8 +1,10 @@
 package file
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/cloudwego/eino/schema"
@@ -325,4 +327,122 @@ func TestGetUpdatedAt_NonEmptyAfterSave(t *testing.T) {
 	ts := fc.GetUpdatedAt()
 	assert.NotEmpty(t, ts)
 	assert.Regexp(t, `^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$`, ts)
+}
+
+// --- SEC-009: malicious ids are rejected before any filesystem access ---
+
+func TestRejectMaliciousIDs(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "memory")
+	m, err := NewFileMemory(FileMemoryConfig{Dir: dir})
+	require.NoError(t, err)
+
+	malicious := []string{
+		"../evil",
+		"..",
+		".",
+		"a/b",
+		`a\b`,
+		"a\x00b",
+		"",
+		"/etc",
+		strings.Repeat("a", 200),
+	}
+
+	for _, bad := range malicious {
+		t.Run(fmt.Sprintf("userId=%q", bad), func(t *testing.T) {
+			_, err := m.GetConversation(bad, "conv1", true)
+			require.Error(t, err)
+			_, err = m.ListConversations(bad)
+			require.Error(t, err)
+			require.Error(t, m.DeleteConversation(bad, "conv1"))
+		})
+		t.Run(fmt.Sprintf("id=%q", bad), func(t *testing.T) {
+			_, err := m.GetConversation("user1", bad, true)
+			require.Error(t, err)
+			require.Error(t, m.DeleteConversation("user1", bad))
+		})
+	}
+
+	// Nothing may have been created on disk: validation happens before any
+	// filesystem call.
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	assert.Empty(t, entries)
+}
+
+func TestRejectEmptyIDDoesNotEscapeRoot(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "memory")
+	m, err := NewFileMemory(FileMemoryConfig{Dir: dir})
+	require.NoError(t, err)
+
+	// An empty id would otherwise create "<dir>/user1/.jsonl": still inside the
+	// root, but it breaks the layout, so it must be rejected.
+	_, err = m.GetConversation("user1", "", true)
+	require.Error(t, err)
+}
+
+// --- SEC-009: two-tenant isolation ---
+
+func TestTwoTenantIsolation(t *testing.T) {
+	dir := t.TempDir()
+	m, err := NewFileMemory(FileMemoryConfig{Dir: dir})
+	require.NoError(t, err)
+
+	convA, err := m.GetConversation("tenantA", "conv", true)
+	require.NoError(t, err)
+	convA.Append(userMsg("a-secret"))
+
+	convB, err := m.GetConversation("tenantB", "conv", true)
+	require.NoError(t, err)
+	convB.Append(userMsg("b-secret"))
+
+	idsA, err := m.ListConversations("tenantA")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"conv"}, idsA)
+
+	idsB, err := m.ListConversations("tenantB")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"conv"}, idsB)
+
+	// A tenant cannot address another tenant's conversation by traversal.
+	require.Error(t, m.DeleteConversation("tenantB", "../../tenantA/conv"))
+	require.Error(t, m.DeleteConversation("../tenantA", "conv"))
+
+	// tenantA's data survived the attempts.
+	reopened, err := NewFileMemory(FileMemoryConfig{Dir: dir})
+	require.NoError(t, err)
+	conv, err := reopened.GetConversation("tenantA", "conv", false)
+	require.NoError(t, err)
+	msgs := conv.GetFullMessages()
+	require.Len(t, msgs, 1)
+	assert.Equal(t, "a-secret", msgs[0].Content)
+}
+
+// --- SEC-009: os.Root blocks symlink escapes ---
+
+func TestSymlinkEscapeIsBlocked(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "memory")
+	outside := filepath.Join(base, "outside.jsonl")
+	require.NoError(t, os.WriteFile(outside, []byte(`{"role":"user","content":"leaked"}`+"\n"), 0o600))
+
+	m, err := NewFileMemory(FileMemoryConfig{Dir: dir})
+	require.NoError(t, err)
+
+	// Create the per-user directory, then plant a symlink pointing outside the
+	// root at the path of a would-be conversation file.
+	_, err = m.GetConversation("u", "c", true)
+	require.NoError(t, err)
+	link := filepath.Join(dir, "u", "leak.jsonl")
+	require.NoError(t, os.Symlink(outside, link))
+
+	conv, err := m.GetConversation("u", "leak", false)
+	require.NoError(t, err)
+	// The escape is refused, so nothing was read from the target.
+	assert.Empty(t, conv.GetFullMessages())
+
+	fc, ok := conv.(*FileConversation)
+	require.True(t, ok)
+	require.Error(t, fc.Save(userMsg("escaped")), "appending through an escaping symlink must fail")
 }

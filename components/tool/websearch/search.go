@@ -31,7 +31,10 @@ func search(ctx context.Context, query string, cfg Config) ([]SearchResult, erro
 	if cfg.SearxngURL == "" {
 		return nil, errors.New("SearxngURL is required for web_search. Set up a SearXNG instance and configure its base URL (e.g. https://searxng.example.com)")
 	}
-	client := getHTTPClient(&cfg)
+	client, err := getHTTPClient(&cfg)
+	if err != nil {
+		return nil, err
+	}
 	return searchWithRetry(ctx, query, cfg, client)
 }
 

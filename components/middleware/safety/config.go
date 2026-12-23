@@ -25,6 +25,16 @@ type Config struct {
 	// WriteToolNames lists tool names that perform write/mutative operations.
 	// Read-only tools not in this list skip the gate (dry-run/confirmed) but are
 	// still audited and subject to policy evaluation.
+	//
+	// Conditional gating contract: a tool NOT listed here may still gate itself.
+	// shell_exec and pipe_exec are the reference implementations: they classify
+	// their arguments (safety.ClassifyCommand) and call safety.GateExecution
+	// before touching a backend, so a gated command still requires dry-run,
+	// confirmed=true and host authorization. Those tools stay out of this list to
+	// keep read-only inspection cheap. When the middleware (or the host) marks a
+	// tool name with safety.WithExecutionAuthorized, GateExecution rule 3 honors
+	// it, so an approval flow that marks e.g. shell_exec on the context keeps
+	// working.
 	WriteToolNames []string `json:"writeToolNames" jsonschema:"description=Tool names that perform write/mutative operations"`
 
 	// AuditSink receives audit events for EVERY tool call (read + write). Required.

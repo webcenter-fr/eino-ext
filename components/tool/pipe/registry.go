@@ -70,11 +70,18 @@ func NewPipeTool(ctx context.Context, cfg *Config) (*Tool, error) {
 
 // WriteToolNames returns the tool names of all pipe write tools.
 //
-// pipe_exec is intentionally NOT a write tool: its shell steps run in the
-// isolated Dagger sandbox and its tool steps invoke read-only registered tools,
-// so it is not gated by the safety middleware. (The command blocklist is still
-// enforced on every shell step, and write tools used as tool steps are gated
-// per-step via Config.WriteToolNames + Config.ExecutionAuthorizer.)
+// It returns nil on purpose: pipe_exec is a *conditionally gated* tool, like
+// shell_exec. It is not blanket-gated by the safety middleware, but
+// Invoke/InvokeAsStream classify every step (safety.ClassifyCommand for shell
+// steps, Config.WriteToolNames for tool steps) and, when at least one step is
+// gated, enforce the pipeline-level dry-run/confirmed + ExecutionAuthorizer
+// gate with safety.GateExecution (tool name "pipe_exec"). A pipeline of only
+// safe read-only steps runs without any gate.
+//
+// The authorizer receives the full pipeline JSON, so an approval covers the
+// whole pipeline (every step's command and args) and subsumes the per-step
+// gate. The regex command blocklist remains enforced on every shell step as
+// defense-in-depth.
 func WriteToolNames() []string {
 	return nil
 }

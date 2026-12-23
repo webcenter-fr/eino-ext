@@ -345,13 +345,30 @@ func newShellToolsForProfiles(ctx context.Context, cfg *Config, factory backendF
 
 // WriteToolNames returns the tool names of all shell write tools.
 //
-// shell_exec is intentionally NOT a write tool: it executes commands in an
-// isolated, narrowly targeted sandbox (a dedicated Kubernetes sidecar container
-// or a Dagger container snapshot) and never mutates production systems
-// directly, so it is not gated by the safety middleware. The command blocklist
-// is still enforced on every execution.
+// It returns nil on purpose: shell_exec is a *conditionally gated* tool, not a
+// blanket write tool. It is therefore not gated by the safety middleware, but
+// its Invoke/InvokeAsStream enforce the dry-run/confirmed + ExecutionAuthorizer
+// gate internally (safety.GateExecution) for every command the classifier
+// (safety.ClassifyCommand) marks gated. Safe read-only commands (ls, cat, grep,
+// find without -delete, sed without -i, ...) run without any gate. See
+// Config.ExecutionAuthorizer and NewAllToolsWithSafety.
+//
+// The regex command blocklist remains enforced on every execution as
+// defense-in-depth; it is not the authorization boundary.
 func WriteToolNames() []string {
 	return nil
+}
+
+// withExecutionAuthorizer forwards the safety middleware's ExecutionAuthorizer
+// onto the shell config when the caller did not set one, without mutating the
+// caller's config.
+func withExecutionAuthorizer(cfg *Config, safetyCfg *safetymw.Config) *Config {
+	if cfg == nil || safetyCfg == nil || safetyCfg.ExecutionAuthorizer == nil || cfg.ExecutionAuthorizer != nil {
+		return cfg
+	}
+	forwarded := *cfg
+	forwarded.ExecutionAuthorizer = safetyCfg.ExecutionAuthorizer
+	return &forwarded
 }
 
 // NewAllToolsWithSafety creates all shell tools with a pre-configured safety middleware.
@@ -361,7 +378,7 @@ func NewAllToolsWithSafety(ctx context.Context, cfg *Config, safetyCfg *safetymw
 
 // newAllToolsWithSafety is the factory-aware variant used by tests.
 func newAllToolsWithSafety(ctx context.Context, cfg *Config, safetyCfg *safetymw.Config, factory backendFactory) ([]tool.InvokableTool, *safetymw.Middleware, error) {
-	shellTool, err := newShellTool(ctx, cfg, factory)
+	shellTool, err := newShellTool(ctx, withExecutionAuthorizer(cfg, safetyCfg), factory)
 	if err != nil {
 		return nil, nil, err
 	}

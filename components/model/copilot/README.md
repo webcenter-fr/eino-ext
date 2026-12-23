@@ -593,6 +593,29 @@ e, _ := copilot.NewEmbedder(ctx, cfg, resolved.Token, resolved.BaseURL, timeout)
 
 Passing an empty `baseURL` returns an error.
 
+## Security
+
+- **Token handling.** `GitHubToken` / `CopilotToken` are never logged, never
+  serialized (`json:"-"` on the config fields) and never part of an error
+  message. The token exchange and every API call keep the credential in headers
+  only.
+- **Error-body redaction (audit SEC-007).** Upstream error bodies are
+  attacker-influenced text — a proxy, a gateway or a misdirected request can
+  echo the credentials it received. Before an error body is truncated (500
+  bytes) and before it reaches an error or a log line, it is scrubbed with
+  `redact.CredentialLiterals("", "", token)` through `redactErrorBody`
+  (`errorSecrets()` on `CopilotModel` and `CopilotEmbedder`; the package-level
+  helpers in `models.go` / `session.go` do the same for the session token). Both
+  the raw token and `Bearer <token>` are removed, longest first, replaced with
+  `[REDACTED]` — truncating first would emit a partially redacted secret.
+- **`AccessToken` never appears in an error.** `errorSecrets()` includes it, so
+  it is scrubbed from every error body alongside the bearer token.
+- Host responsibilities: keep the PAT/Copilot token in a secret store, scope it
+  to "Copilot Requests" only, and treat the integration-test token
+  (`COPILOT_INTEGRATION_TOKEN` in CI, a protected environment) as a separate
+  least-privilege credential. The redaction is defense in depth, not a
+  substitute for a trusted endpoint.
+
 ## Troubleshooting
 
 ### `421 Misdirected Request` on any Copilot endpoint

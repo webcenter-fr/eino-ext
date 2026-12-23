@@ -143,12 +143,12 @@ func (m *CopilotModel) acquireFusionAuto(ctx context.Context, tier, prompt strin
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, errors.Errorf("copilot: fusion /auto returned status %d: %s", resp.StatusCode, redactErrorBody(respBody))
+		return nil, errors.Errorf("copilot: fusion /auto returned status %d: %s", resp.StatusCode, redactErrorBody(respBody, m.errorSecrets()))
 	}
 
 	var sresp sessionResponse
 	if err := json.Unmarshal(respBody, &sresp); err != nil {
-		return nil, errors.Wrapf(err, "copilot: failed to decode fusion response (content-type %q, body: %s)", resp.Header.Get("Content-Type"), redactErrorBody(respBody))
+		return nil, errors.Wrapf(err, "copilot: failed to decode fusion response (content-type %q, body: %s)", resp.Header.Get("Content-Type"), redactErrorBody(respBody, m.errorSecrets()))
 	}
 	if sresp.SelectedModel == "" {
 		return nil, errors.New("copilot: fusion response returned empty selected_model")

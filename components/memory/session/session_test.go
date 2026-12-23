@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -370,5 +371,53 @@ func TestConcurrentTurnsAcrossSessions(t *testing.T) {
 
 	if got := sm.activeLocks(); got != 0 {
 		t.Fatalf("expected all locks cleaned up, got %d", got)
+	}
+}
+
+// --- SEC-009: session manager validates ids before touching the store ---
+
+func TestSessionManagerRejectsMaliciousIDs(t *testing.T) {
+	dir := t.TempDir()
+	mem, err := file.NewFileMemory(file.FileMemoryConfig{Dir: dir})
+	if err != nil {
+		t.Fatalf("NewFileMemory: %v", err)
+	}
+	sm, err := NewSessionManager(Config{Memory: mem})
+	if err != nil {
+		t.Fatalf("NewSessionManager: %v", err)
+	}
+
+	malicious := []string{"../evil", "..", ".", "a/b", `a\b`, "a\x00b", "", "/etc", strings.Repeat("a", 200)}
+
+	for _, bad := range malicious {
+		if _, err := sm.BeginTurn(bad, "c1", schema.UserMessage("hi")); err == nil {
+			t.Fatalf("BeginTurn with userId %q: expected error", bad)
+		}
+		if _, err := sm.BeginTurn("u1", bad, schema.UserMessage("hi")); err == nil {
+			t.Fatalf("BeginTurn with id %q: expected error", bad)
+		}
+		if _, err := sm.ListConversations(bad); err == nil {
+			t.Fatalf("ListConversations with userId %q: expected error", bad)
+		}
+		if err := sm.DeleteConversation(bad, "c1"); err == nil {
+			t.Fatalf("DeleteConversation with userId %q: expected error", bad)
+		}
+		if err := sm.DeleteConversation("u1", bad); err == nil {
+			t.Fatalf("DeleteConversation with id %q: expected error", bad)
+		}
+	}
+
+	// Rejected turns must not leave a lock behind.
+	if got := sm.activeLocks(); got != 0 {
+		t.Fatalf("expected 0 active locks, got %d", got)
+	}
+
+	// Nothing was created on disk.
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected empty memory dir, got %v", entries)
 	}
 }

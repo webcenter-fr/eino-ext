@@ -20,6 +20,7 @@ import (
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/dagger"
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/egress"
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/profile"
+	toolkitsafety "github.com/webcenter-fr/eino-ext/libs/toolkit/safety"
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/workspace"
 )
 
@@ -78,6 +79,10 @@ type Config struct {
 	Kubernetes     *KubernetesConfig `json:"kubernetes,omitempty" validate:"required_if=Backend kubernetes,excluded_if=Backend dagger" jsonschema:"description=Kubernetes sidecar target and execution limits; required for the Kubernetes backend and forbidden for Dagger"`
 	MaxOutputBytes int               `json:"maxOutputBytes,omitempty" validate:"omitempty,gte=1024,lte=10485760" jsonschema:"description=Maximum bytes per stream presented to the LLM; zero preserves unlimited output"`
 	MaxOutputLines int               `json:"maxOutputLines,omitempty" validate:"omitempty,gte=10,lte=10000" jsonschema:"description=Maximum lines per stream presented to the LLM; zero preserves unlimited output"`
+
+	// ExecutionAuthorizer authorizes real execution of every command the
+	// classifier marks gated. It is not serialized: hosts set it in code.
+	ExecutionAuthorizer toolkitsafety.ExecutionAuthorizer `json:"-" validate:"-" jsonschema:"-"`
 }
 
 // KubernetesConfig identifies one administrator-owned agent/sidecar pair. The
@@ -120,6 +125,7 @@ type Params struct {
 	Repo              string   `json:"repo,omitempty" validate:"omitempty" jsonschema:"(optional) Repository name; resolves the session workspace when set with owner"`
 	PersistChanges    bool     `json:"persistChanges,omitempty" jsonschema:"(optional) Dagger only: if true, export container /workspace changes back to the host (excluding .git). Unsupported on Kubernetes, where volume writes are live."`
 	DryRun            bool     `json:"dryRun,omitempty" jsonschema:"(optional) If true, preview the command without executing"`
+	Confirmed         bool     `json:"confirmed,omitempty" jsonschema:"(optional) Required (with host authorization) to execute a command classified as gated; safe read-only commands ignore it"`
 	FilterPattern     string   `json:"filterPattern,omitempty" validate:"omitempty" jsonschema:"(optional) A Go RE2 regex applied on each stdout line. RE2 does NOT support lookahead (?=...)/(?!...), lookbehind (?<=...)/(?<!...), or backreferences — such patterns return an error. Example: 'error|panic'. Invalid regex returns an error."`
 	Timeout           string   `json:"timeout,omitempty" validate:"omitempty,duration" jsonschema:"(optional) Timeout duration string (e.g. '30s', '5m')"`
 	AllowLocalNetwork *bool    `json:"allowLocalNetwork,omitempty" jsonschema:"(optional) Override to allow local network access for this call (Dagger only)"`

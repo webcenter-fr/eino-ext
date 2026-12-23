@@ -168,6 +168,12 @@ func (m *Middleware) WrapModel(_ context.Context, cm model.BaseChatModel, _ *adk
 // dry-run/confirm gate plus the host-execution authorization. It emits reject
 // audit events on failure. On success it returns the (possibly
 // authorization-marked) context and the phase the call should be audited under.
+//
+// Conditional gating: tools outside Config.WriteToolNames are passed straight
+// through (PhaseRead) and may self-gate inside their own Invoke with
+// safety.GateExecution (shell_exec, pipe_exec). A test- or host-provided
+// safety.WithExecutionAuthorized(ctx, name) grant still satisfies
+// GateExecution rule 3, so marking a tool here remains a valid approval path.
 func (m *Middleware) preflight(ctx context.Context, toolName, callID, args string, isWrite bool) (context.Context, safety.Phase, error) {
 	params, parseErr := parseArgs(args)
 	if parseErr != nil {

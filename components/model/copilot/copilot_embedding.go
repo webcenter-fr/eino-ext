@@ -10,6 +10,7 @@ import (
 
 	"emperror.dev/errors"
 	"github.com/cloudwego/eino/components/embedding"
+	"github.com/webcenter-fr/eino-ext/libs/toolkit/redact"
 	"github.com/webcenter-fr/eino-ext/libs/toolkit/validate"
 )
 
@@ -84,6 +85,12 @@ func NewEmbedder(ctx context.Context, cfg *EmbedderConfig, copilotToken, baseURL
 	}, nil
 }
 
+// errorSecrets returns every literal form of the embedding credential, so an
+// error body that echoes it can be scrubbed before truncation.
+func (e *CopilotEmbedder) errorSecrets() []string {
+	return redact.CredentialLiterals("", "", e.token)
+}
+
 // EmbedStrings generates embeddings for the provided texts.
 func (e *CopilotEmbedder) EmbedStrings(ctx context.Context, texts []string, opts ...embedding.Option) ([][]float64, error) {
 	payload, err := json.Marshal(copilotEmbedRequest{
@@ -115,7 +122,7 @@ func (e *CopilotEmbedder) EmbedStrings(ctx context.Context, texts []string, opts
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, errors.Errorf("copilot: embedding API returned status %d: %s", resp.StatusCode, redactErrorBody(respBody))
+		return nil, errors.Errorf("copilot: embedding API returned status %d: %s", resp.StatusCode, redactErrorBody(respBody, e.errorSecrets()))
 	}
 
 	var embedResp copilotEmbedResponse
